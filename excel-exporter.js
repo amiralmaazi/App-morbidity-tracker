@@ -314,10 +314,8 @@ function patchWorksheetXml(xml, opsMap) {
       const innerStr = inner || '';
       const fMatch = innerStr.match(/<f(?:\s[^>/]*)?\/>|<f(?:\s[^>/]*)?>[\s\S]*?<\/f>/);
       if (!fMatch) {
-        if (op.isStr) {
-          return op.val ? `<c r="${ref}"${cleanAttrs} t="inlineStr"><is><t xml:space="preserve">${escXml(op.val)}</t></is></c>` : `<c r="${ref}"${cleanAttrs}/>`;
-        }
-        return `<c r="${ref}"${cleanAttrs}><v>${op.val}</v></c>`;
+        // Leave non-formula / shaded blocked cells untouched so template stays 100% clean
+        return full;
       }
       const fTag = fMatch[0];
       if (op.isStr) {
@@ -836,19 +834,32 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
   const doctorName = facilityObj.doctor || 'Dr. AmirAl_maazi';
 
   // Filter strictly by Reporting Month Cycle: 26th of previous month -> 25th of target month
-  const monthCases = allCasesArr.filter(c => {
-    const ds = String(c.date || '').slice(0, 10);
+  const safeCases = Array.isArray(allCasesArr) ? allCasesArr : [];
+  const safeStandaloneRefs = Array.isArray(standaloneRefsArr) ? standaloneRefsArr : [];
+  const monthCases = safeCases.filter(c => {
+    const ds = String((c && c.date) || '').slice(0, 10);
     return ds >= cycleStartISO && ds <= cycleEndISO;
   });
   const monthRefs = [
-    ...monthCases.filter(c => c.referral).map(c => ({
-      date: c.date, type: c.referral.type, gender: c.gender,
-      ageGroup: c.ageGroup, cash: c.referral.cash, comment: c.referral.comment
+    ...monthCases.filter(c => c && c.referral && c.referral.type).map(c => ({
+      date: String(c.date || '').slice(0, 10),
+      type: c.referral.type,
+      gender: c.gender,
+      ageGroup: c.ageGroup,
+      cash: Boolean(c.referral.cash),
+      comment: String(c.referral.comment || '')
     })),
-    ...standaloneRefsArr.filter(r => {
-      const ds = String(r.date || '').slice(0, 10);
-      return ds >= cycleStartISO && ds <= cycleEndISO;
-    })
+    ...safeStandaloneRefs.filter(r => {
+      const ds = String((r && r.date) || '').slice(0, 10);
+      return Boolean(r && r.type) && ds >= cycleStartISO && ds <= cycleEndISO;
+    }).map(r => ({
+      date: String(r.date || '').slice(0, 10),
+      type: r.type,
+      gender: r.gender,
+      ageGroup: r.ageGroup,
+      cash: Boolean(r.cash),
+      comment: String(r.comment || '')
+    }))
   ];
 
   const weeklySummaries = [];
@@ -880,7 +891,7 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
       };
 
       const dCases = wkCases.filter(c => matchSlot(c.date));
-      const dRefs = wkRefs.filter(r => matchSlot(c.date));
+      const dRefs = wkRefs.filter(r => matchSlot(r.date));
       const dOps = { triageF: 0, triageM: 0, ghoF: 0, ghoM: 0 };
       Object.entries(dailyOpsObj || {}).forEach(([dStr, v]) => {
         if (isEmptyWeek) return;
@@ -942,4 +953,4 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
   const fname = `YEM-HOD-ECHO 23028-HCs-Morbidity Report-${siteName}-${mLabel}.xlsx`.replace(/[\\/:*?"<>|]/g, '_');
 
   return { pureBase64, filename: fname };
-}
+                        }
