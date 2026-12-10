@@ -1639,37 +1639,44 @@ function writeBlobToCordovaDir(dirUrl, fileName, blob) {
   });
 }
 
-// حفظ الملف مباشرة في الجهاز (يدعم أندرويد APK عبر cordova-plugin-file + تنزيل مباشر في المتصفح)
+// حفظ الملف مباشرة في مجلد التنزيلات العام (Download) عبر Android MediaStore API + دعم المتصفح
 async function saveBase64FileToDevice(pureBase64, filename, mimeType) {
   const safeName = sanitizeExportFilename(filename);
-  const blob = base64ToBlob(pureBase64, mimeType);
 
-  // 1. داخل تطبيق الأندرويد (Cordova) مع إضافة cordova-plugin-file
-  if (window.cordova && window.resolveLocalFileSystemURL && window.cordova.file) {
-    const candidateDirs = [];
-    if (window.cordova.file.externalRootDirectory) {
-      candidateDirs.push({ url: window.cordova.file.externalRootDirectory + 'Download/', label: 'مجلد التنزيلات (Download)' });
-    }
-    if (window.cordova.file.externalDataDirectory) {
-      candidateDirs.push({ url: window.cordova.file.externalDataDirectory, label: 'مجلد التطبيق (Android/data/com.echo.morbiditypro/files)' });
-    }
-    for (const dir of candidateDirs) {
-      try {
-        await writeBlobToCordovaDir(dir.url, safeName, blob);
-        showToast(`✅ تم حفظ الملف في ${dir.label}: ${safeName}`);
-        alert(`✅ تم حفظ الملف في الجهاز بنجاح!\n\nاسم الملف:\n${safeName}\n\nالمسار:\n${dir.label}`);
-        return true;
-      } catch (e) {}
+  // 1. داخل تطبيق الأندرويد (Cordova) عبر إضافة DownloadSaver (تحفظ في Download العام على أندرويد 10-15 بدون تعارض Scoped Storage)
+  if (window.DownloadSaver && typeof window.DownloadSaver.saveBase64 === 'function') {
+    try {
+      const res = await new Promise((resolve, reject) => {
+        window.DownloadSaver.saveBase64(safeName, mimeType || 'application/octet-stream', pureBase64, resolve, reject);
+      });
+      const savedName = (res && res.fileName) ? res.fileName : safeName;
+      showToast(`✅ تم الحفظ في التنزيلات (Download): ${savedName}`);
+      alert(`✅ تم حفظ الملف في مجلد التنزيلات بنجاح!\n\nاسم الملف:\n${savedName}\n\nالمسار:\nالتخزين الداخلي / Download`);
+      return true;
+    } catch (e) {
+      // في حال فشل الحفظ المباشر ننتقل للبديل التالي
     }
   }
 
-  // 2. إذا كان داخل APK قديم بدون cordova-plugin-file -> افتح نافذة الحفظ/المشاركة
+  const blob = base64ToBlob(pureBase64, mimeType);
+
+  // 2. محاولة الحفظ في Download للأجهزة القديمة جداً (أندرويد 8-9) بدون الحفظ في مسار Android/data المحمي
+  if (window.cordova && window.resolveLocalFileSystemURL && window.cordova.file && window.cordova.file.externalRootDirectory) {
+    try {
+      await writeBlobToCordovaDir(window.cordova.file.externalRootDirectory + 'Download/', safeName, blob);
+      showToast(`✅ تم حفظ الملف في مجلد التنزيلات (Download): ${safeName}`);
+      alert(`✅ تم حفظ الملف في مجلد التنزيلات بنجاح!\n\nاسم الملف:\n${safeName}\n\nالمسار:\nالتخزين الداخلي / Download`);
+      return true;
+    } catch (e) {}
+  }
+
+  // 3. إذا كانت النسخة قديمة بدون إضافة DownloadSaver -> افتح نافذة المشاركة/الحفظ بدلاً من إخفائه في Android/data
   if (window.cordova && window.plugins && window.plugins.socialsharing) {
-    await shareBase64File(pureBase64, safeName, mimeType, 'حفظ الملف في الجهاز (اختر الملفات أو Drive)');
+    await shareBase64File(pureBase64, safeName, mimeType, 'حفظ الملف في الجهاز (اختر مدير الملفات أو التنزيلات)');
     return true;
   }
 
-  // 3. في المتصفح (جوال أو كمبيوتر) -> تنزيل مباشر لمجلد Downloads
+  // 4. في المتصفح (جوال أو كمبيوتر) -> تنزيل مباشر لمجلد Downloads
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -1677,7 +1684,7 @@ async function saveBase64FileToDevice(pureBase64, filename, mimeType) {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 2500);
-  showToast('📥 تم حفظ الملف في مجلد التنزيلات: ' + safeName);
+  showToast('📥 تم حفظ الملف في مجلد التنزيلات (Download): ' + safeName);
   return true;
 }
 
