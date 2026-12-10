@@ -32,10 +32,14 @@ jobs:
           yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses || true
           ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: 5. Create Cordova App, Copy Modules & Patch AndroidX
+      - name: 5. Create Cordova App, Copy Modules, Add DownloadSaver Plugin & Patch AndroidX
         run: |
           npm install -g cordova
           cordova create app com.echo.morbiditypro "MorbidityPro"
+
+          # Auto-increment version & android-versionCode on every build for smooth in-place updates
+          APP_VER_CODE=$((10000 + ${{ github.run_number }}))
+          sed -i "s|version=\"1.0.0\"|version=\"1.0.${{ github.run_number }}\" android-versionCode=\"${APP_VER_CODE}\"|g" app/config.xml
 
           cp index.html styles.css data.js excel-exporter.js app.js manifest.json app/www/
           [ -f "sw.js" ] && cp sw.js app/www/ || true
@@ -58,21 +62,243 @@ jobs:
           sed -i 's|https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js|lib/xlsx.full.min.js|g' app/www/index.html
           sed -i 's|https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js|lib/jszip.min.js|g' app/www/index.html
 
+          # Create native Android MediaStore DownloadSaver plugin (saves directly to public Download folder on Android 10-15)
+          mkdir -p app/local-plugins/download-saver/www app/local-plugins/download-saver/src/android
+
+          cat << 'PLUGIN_XML_EOF' > app/local-plugins/download-saver/plugin.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plugin id="cordova-plugin-download-saver" version="1.0.0"
+                  xmlns="http://apache.org/cordova/ns/plugins/1.0"
+                  xmlns:android="http://schemas.android.com/apk/res/android">
+            <name>DownloadSaver</name>
+            <js-module src="www/DownloadSaver.js" name="DownloadSaver">
+              <clobbers target="window.DownloadSaver" />
+            </js-module>
+            <platform name="android">
+              <config-file target="res/xml/config.xml" parent="/*">
+                <feature name="DownloadSaver">
+                  <param name="android-package" value="com.echo.morbiditypro.DownloadSaver" />
+                </feature>
+              </config-file>
+              <source-file src="src/android/DownloadSaver.java" target-dir="src/com/echo/morbiditypro" />
+            </platform>
+          </plugin>
+          PLUGIN_XML_EOF
+
+          cat << 'PLUGIN_JS_EOF' > app/local-plugins/download-saver/www/DownloadSaver.js
+          var exec = require('cordova/exec');
+          var DownloadSaver = {
+            saveBase64: function (fileName, mimeType, base64Data, success, error) {
+              exec(success, error, 'DownloadSaver', 'saveBase64', [fileName, mimeType, base64Data]);
+            }
+          };
+          module.exports = DownloadSaver;
+          PLUGIN_JS_EOF
+
+          cat << 'PLUGIN_JAVA_EOF' > app/local-plugins/download-saver/src/android/DownloadSaver.java
+          package com.echo.morbiditypro;
+
+          import android.Manifest;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+
+          import org.apache.cordova.CallbackContext;
+          import org.apache.cordova.CordovaPlugin;
+          import org.json.JSONArray;
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          public class DownloadSaver extends CordovaPlugin {
+              private static final int REQ_WRITE_PERM = 5042;
+              private String pendingFileName;
+              private String pendingMimeType;
+              private String pendingBase64;
+              private CallbackContext pendingCallback;
+
+              @Override
+              public boolean execute(String action, JSONArray args, CallbackContext callbackContext) throws JSONException {
+                  if ("saveBase64".equals(action)) {
+                      final String fileName = args.optString(0, "ECHO23028_File");
+                      final String mimeType = args.optString(1, "application/octet-stream");
+                      final String base64Data = args.optString(2, "");
+                      if (base64Data.isEmpty()) {
+                          callbackContext.error("Empty file data");
+                          return true;
+                      }
+                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                          !cordova.hasPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+                          pendingFileName = fileName;
+                          pendingMimeType = mimeType;
+                          pendingBase64 = base64Data;
+                          pendingCallback = callbackContext;
+                          cordova.requestPermission(this, REQ_WRITE_PERM, Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                          return true;
+                      }
+                      saveAsync(fileName, mimeType, base64Data, callbackContext);
+                      return true;
+                  }
+                  return false;
+              }
+
+              @Override
+              public void onRequestPermissionResult(int requestCode, String[] permissions, int[] grantResults) throws JSONException {
+                  if (requestCode == REQ_WRITE_PERM && pendingCallback != null) {
+                      CallbackContext cb = pendingCallback;
+                      String fn = pendingFileName;
+                      String mt = pendingMimeType;
+                      String b64 = pendingBase64;
+                      pendingCallback = null;
+                      pendingBase64 = null;
+                      if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                          saveAsync(fn, mt, b64, cb);
+                      } else {
+                          cb.error("Storage permission denied");
+                      }
+                  }
+              }
+
+              private void saveAsync(final String fileName, final String mimeType, final String base64Data, final CallbackContext callbackContext) {
+                  cordova.getThreadPool().execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              String cleanB64 = base64Data;
+                              int commaIdx = cleanB64.indexOf(',');
+                              if (cleanB64.startsWith("data:") && commaIdx != -1) {
+                                  cleanB64 = cleanB64.substring(commaIdx + 1);
+                              }
+                              byte[] bytes = Base64.decode(cleanB64, Base64.DEFAULT);
+                              JSONObject res;
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                  res = saveViaMediaStore(fileName, mimeType, bytes);
+                              } else {
+                                  res = saveViaLegacyDownloads(fileName, mimeType, bytes);
+                              }
+                              callbackContext.success(res);
+                          } catch (Exception e) {
+                              callbackContext.error(e.getMessage() != null ? e.getMessage() : "Failed to save to Download");
+                          }
+                      }
+                  });
+              }
+
+              private JSONObject saveViaMediaStore(String fileName, String mimeType, byte[] bytes) throws Exception {
+                  Context ctx = cordova.getActivity().getApplicationContext();
+                  ContentResolver resolver = ctx.getContentResolver();
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                  values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                  values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                  values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                  Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                  if (uri == null) {
+                      throw new Exception("Could not create MediaStore entry in Download");
+                  }
+                  try (OutputStream os = resolver.openOutputStream(uri)) {
+                      if (os == null) {
+                          throw new Exception("Could not open output stream");
+                      }
+                      os.write(bytes);
+                      os.flush();
+                  } catch (Exception e) {
+                      try { resolver.delete(uri, null, null); } catch (Exception ignored) {}
+                      throw e;
+                  }
+
+                  ContentValues done = new ContentValues();
+                  done.put(MediaStore.Downloads.IS_PENDING, 0);
+                  resolver.update(uri, done, null, null);
+
+                  String actualName = fileName;
+                  try (Cursor c = resolver.query(uri, new String[]{MediaStore.Downloads.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          String n = c.getString(0);
+                          if (n != null && !n.isEmpty()) actualName = n;
+                      }
+                  } catch (Exception ignored) {}
+
+                  JSONObject obj = new JSONObject();
+                  obj.put("fileName", actualName);
+                  obj.put("path", "Download/" + actualName);
+                  obj.put("uri", uri.toString());
+                  return obj;
+              }
+
+              @SuppressWarnings("deprecation")
+              private JSONObject saveViaLegacyDownloads(String fileName, String mimeType, byte[] bytes) throws Exception {
+                  File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                  if (!dir.exists() && !dir.mkdirs()) {
+                      throw new Exception("Could not access Download directory");
+                  }
+                  File outFile = new File(dir, fileName);
+                  try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                      fos.write(bytes);
+                      fos.flush();
+                  }
+                  Context ctx = cordova.getActivity().getApplicationContext();
+                  MediaScannerConnection.scanFile(ctx, new String[]{outFile.getAbsolutePath()}, new String[]{mimeType}, null);
+
+                  JSONObject obj = new JSONObject();
+                  obj.put("fileName", outFile.getName());
+                  obj.put("path", "Download/" + outFile.getName());
+                  return obj;
+              }
+          }
+          PLUGIN_JAVA_EOF
+
           cd app
           cordova platform add android@13.0.0
           cordova plugin add cordova-plugin-file
           cordova plugin add cordova-plugin-x-socialsharing
           cordova plugin add cordova-plugin-androidx-adapter
+          cordova plugin add ./local-plugins/download-saver
 
           # Patch legacy android.support imports to AndroidX to prevent Exit Code 1
           find platforms/android plugins -name "*.java" -exec sed -i 's/android\.support\.v4\.content\.FileProvider/androidx.core.content.FileProvider/g' {} + || true
           find platforms/android plugins -name "*.java" -exec sed -i 's/android\.support\.v4\.app\.ActivityCompat/androidx.core.app.ActivityCompat/g' {} + || true
 
-      - name: 6. Build Android APK
+      - name: 6. Build Signed Android APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           cd app
-          cordova build android --debug
-          cp platforms/android/app/build/outputs/apk/debug/app-debug.apk ../MorbidityPro-ECHO23028.apk
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$PWD/release.keystore"
+            STORE_PASS="${ANDROID_KEYSTORE_PASS:-morbidity123}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-morbiditykey}"
+            KEY_PASS="${ANDROID_KEY_PASS:-$STORE_PASS}"
+
+            cordova build android --release -- \
+              --packageType=apk \
+              --keystore="$PWD/release.keystore" \
+              --storePassword="$STORE_PASS" \
+              --alias="$KEY_ALIAS" \
+              --password="$KEY_PASS"
+
+            cp platforms/android/app/build/outputs/apk/release/app-release.apk ../MorbidityPro-ECHO23028.apk
+            rm -f "$PWD/release.keystore"
+          else
+            echo "WARNING: ANDROID_KEYSTORE_B64 secret not found. Building random debug APK."
+            cordova build android --debug
+            cp platforms/android/app/build/outputs/apk/debug/app-debug.apk ../MorbidityPro-ECHO23028.apk
+          fi
 
       - name: 7. Upload Ready APK
         uses: actions/upload-artifact@v4
