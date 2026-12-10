@@ -65,6 +65,20 @@ jobs:
           # Create native Android MediaStore DownloadSaver plugin (saves directly to public Download folder on Android 10-15)
           mkdir -p app/local-plugins/download-saver/www app/local-plugins/download-saver/src/android
 
+          cat << 'PLUGIN_PKG_EOF' > app/local-plugins/download-saver/package.json
+          {
+            "name": "cordova-plugin-download-saver",
+            "version": "1.0.0",
+            "description": "Save base64 files directly to Android public Download folder via MediaStore",
+            "cordova": {
+              "id": "cordova-plugin-download-saver",
+              "platforms": [
+                "android"
+              ]
+            }
+          }
+          PLUGIN_PKG_EOF
+
           cat << 'PLUGIN_XML_EOF' > app/local-plugins/download-saver/plugin.xml
           <?xml version="1.0" encoding="UTF-8"?>
           <plugin id="cordova-plugin-download-saver" version="1.0.0"
@@ -153,8 +167,7 @@ jobs:
                   return false;
               }
 
-              @Override
-              public void onRequestPermissionResult(int requestCode, String[] permissions, int[] grantResults) throws JSONException {
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) throws JSONException {
                   if (requestCode == REQ_WRITE_PERM && pendingCallback != null) {
                       CallbackContext cb = pendingCallback;
                       String fn = pendingFileName;
