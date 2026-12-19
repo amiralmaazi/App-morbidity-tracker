@@ -190,6 +190,130 @@
   </div>
 </div>
 
+<!-- نافذة استخراج الحالات من صورة السجل الورقي (الذكاء الاصطناعي + الاستيراد السريع) -->
+<div id="scanRegisterModal" class="modal-backdrop hidden">
+  <div class="modal-card modal-card-wide">
+    <div class="modal-head">
+      <h3>📷 استخراج الحالات من صورة السجل الورقي (AI Scanner)</h3>
+      <button class="btn-action btn-pdf" onclick="closeModal('scanRegisterModal')">✖</button>
+    </div>
+
+    <div class="panel-box scan-meta-bar">
+      <div class="row-gap" style="justify-content:space-between;">
+        <div class="row-gap">
+          <label style="font-size:12px;font-weight:900;color:#0f172a;">📅 تاريخ الحالات المستخرجة:</label>
+          <input type="date" id="scanTargetDate" class="mini-select">
+        </div>
+        <span class="scan-rules-chip">✅ يُستخرج: الجنس، العمر، نوع الحالة، التشخيص، والملاحظات (فارغ = Host)</span>
+      </div>
+    </div>
+
+    <div class="scan-mode-tabs">
+      <button id="scanTabBtnApi" class="scan-mode-btn active" onclick="switchScanMode('api')">🤖 المسح المباشر بالصورة (Gemini API)</button>
+      <button id="scanTabBtnPaste" class="scan-mode-btn" onclick="switchScanMode('paste')">📋 استيراد سريع من محادثة Gemini (بدون API)</button>
+    </div>
+
+    <!-- الوضع 1: المسح المباشر عبر Gemini API -->
+    <div id="scanModeApi">
+      <div class="panel-box scan-api-box">
+        <div class="row-gap" style="justify-content:space-between;margin-bottom:6px;">
+          <div class="panel-title" style="margin:0;">🔑 إعدادات مفتاح Gemini API (يُحفظ في جهازك فقط):</div>
+          <span id="scanApiStatusBadge" class="device-pill">غير مضبوط</span>
+        </div>
+        <div class="grid-2" style="margin-bottom:6px;">
+          <div class="row-gap">
+            <input type="password" id="geminiApiKeyInput" class="form-input flex-1" dir="ltr" placeholder="الصق مفتاح Gemini API Key هنا (AIza...)">
+            <button class="btn-action btn-backup" style="padding:7px 9px;" onclick="toggleGeminiKeyVisibility()" title="إظهار / إخفاء المفتاح">👁️</button>
+          </div>
+          <div class="row-gap">
+            <select id="geminiModelSelect" class="form-input flex-1" dir="ltr">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (سريع ودقيق - موصى به)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (دقة أعلى للخط الصعب)</option>
+              <option value="gemini-2.0-flash">gemini-2.0-flash (بديل سريع)</option>
+            </select>
+            <button class="btn-action btn-excel" onclick="saveGeminiApiSettings()">💾 حفظ</button>
+          </div>
+        </div>
+        <div style="font-size:11px;color:#475569;line-height:1.4;">
+          💡 يمكنك الحصول على مفتاح من <strong>aistudio.google.com</strong> (منفصل تماماً عن اشتراك تطبيق Gemini). التطبيق يبقى أوفلاين بالكامل ولا يحتاج للإنترنت إلا لحظة قراءة الصورة.
+        </div>
+      </div>
+
+      <div class="panel-box panel-green">
+        <div class="panel-title">🖼️ اختر أو صوّر صفحة السجل الورقي:</div>
+        <div class="row-gap" style="margin-bottom:8px;">
+          <button class="btn-action btn-scan flex-1" onclick="document.getElementById('scanCameraInput').click()">📷 تصوير السجل بالكاميرا</button>
+          <button class="btn-action btn-facility flex-1" onclick="document.getElementById('scanGalleryInput').click()">🖼️ اختيار صورة من المعرض</button>
+        </div>
+        <input type="file" id="scanCameraInput" class="sr-file-input" accept="image/*" capture="environment" onchange="handleRegisterImageSelected(event)">
+        <input type="file" id="scanGalleryInput" class="sr-file-input" accept="image/*" onchange="handleRegisterImageSelected(event)">
+
+        <div id="scanImagePreviewWrap" class="scan-preview-wrap hidden">
+          <img id="scanPreviewImg" class="scan-preview-img" alt="معاينة صورة السجل">
+          <div class="row-gap" style="justify-content:center;margin-top:8px;">
+            <button class="btn-action btn-backup" onclick="rotateScanPreview(-90)">↺ تدوير يسار 90°</button>
+            <button class="btn-action btn-backup" onclick="rotateScanPreview(90)">↻ تدوير يمين 90°</button>
+            <button class="btn-action btn-pdf" onclick="clearScanPreview()">🗑️ إزالة الصورة</button>
+          </div>
+          <div style="font-size:11px;color:#475569;text-align:center;margin-top:4px;">💡 إذا كانت الصورة مقلوبة أو بالعرض (مثل السجل الأفقي)، استخدم زر التدوير لتعديل اتجاهها قبل الاستخراج لرفع الدقة.</div>
+        </div>
+
+        <button id="btnRunAiScan" class="btn-action btn-excel full-btn" style="margin-top:10px;padding:11px;" onclick="runGeminiRegisterScan()">✨ استخراج جميع الحالات من الصورة الآن</button>
+        <div id="scanProgressText" class="scan-progress-msg hidden"></div>
+      </div>
+    </div>
+
+    <!-- الوضع 2: الاستيراد السريع عبر النسخ واللصق (بدون مفتاح API) -->
+    <div id="scanModePaste" class="hidden">
+      <div class="panel-box">
+        <div class="panel-title">1. انسخ أمر الاستخراج الجاهز وأرسله مع صورة السجل في محادثة Gemini:</div>
+        <p style="font-size:12px;color:#334155;margin:0 0 8px 0;line-height:1.5;">
+          هذه الطريقة تستخدم اشتراكك الحالي في تطبيق Gemini بدون الحاجة لأي مفتاح API. اضغط زر النسخ أدناه، ثم أرفق صورة السجل مع النص المنسوخ في Gemini، وبعدها انسخ النتيجة وألصقها في الخطوة 2.
+        </p>
+        <button class="btn-action btn-scan full-btn" onclick="copyRegisterPromptToClipboard()">📋 نسخ أمر الاستخراج الجاهز (Prompt) لـ Gemini</button>
+      </div>
+      <div class="panel-box panel-green">
+        <div class="panel-title">2. الصق النتيجة (JSON) هنا لفتح جدول المراجعة والتأكيد:</div>
+        <textarea id="scanPasteJsonArea" class="backup-textarea" style="height:120px;" placeholder='الصق كود JSON المستخرج من Gemini هنا...'></textarea>
+        <button class="btn-action btn-excel full-btn" onclick="parsePastedRegisterResult()">📥 قراءة البيانات وعرضها في جدول المراجعة</button>
+      </div>
+    </div>
+
+    <!-- جدول المراجعة والتعديل الموحد قبل الاعتماد -->
+    <div id="scanReviewSection" class="panel-box scan-review-box hidden">
+      <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+        <div class="panel-title" style="margin:0;color:#0f766e;">📋 مراجعة الحالات المستخرجة قبل الإضافة (<span id="scanReviewCount">0</span> حالة)</div>
+        <div class="row-gap">
+          <span id="scanWarnCountBadge" class="badge-edews hidden">⚠️ صفوف تحتاج مراجعة: 0</span>
+          <button class="btn-action btn-backup" onclick="addEmptyScanReviewRow()">➕ صف يدوي</button>
+          <button class="btn-action btn-pdf" onclick="clearScanReviewRows()">🗑️ مسح القائمة</button>
+        </div>
+      </div>
+      <div class="scan-review-table-wrap">
+        <table class="log-table scan-review-table">
+          <thead>
+            <tr>
+              <th><input type="checkbox" id="scanCheckAll" checked onchange="toggleAllScanRows(this.checked)"></th>
+              <th>#</th>
+              <th>الجنس</th>
+              <th>العمر (ECHO)</th>
+              <th>&gt;65</th>
+              <th>نوع الحالة</th>
+              <th>الفئة الخاصة (الملاحظات)</th>
+              <th>التشخيص الرسمي (1–55)</th>
+              <th>حذف</th>
+            </tr>
+          </thead>
+          <tbody id="scanReviewTbody"></tbody>
+        </table>
+      </div>
+      <div class="row-gap" style="margin-top:10px;">
+        <button id="btnCommitScannedCases" class="btn-action btn-excel flex-1" style="padding:11px;font-size:13.5px;" onclick="commitScannedCasesToLog()">✅ اعتماد وإضافة جميع الحالات المحددة إلى السجل</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- الشريط العلوي -->
 <header class="app-header">
   <div class="header-top">
@@ -209,6 +333,7 @@
     <span id="dayWeekLabel" class="day-week-label"></span>
     <button id="btnCyclePill" class="btn-action btn-cycle" onclick="openCycleModal()">🗓️ ضبط الدورة</button>
     <div class="spacer"></div>
+    <button class="btn-action btn-scan" onclick="openScanRegisterModal()">📷 استخراج من السجل</button>
     <button class="btn-action btn-facility" onclick="openModal('facilityModal')">⚙️ المرفق</button>
     <button class="btn-action btn-backup" onclick="openModal('guideModal')">📖 الدليل</button>
     <button id="btnTemplateMgr" class="btn-action btn-edit" onclick="openTemplateModal()">📄 القالب</button>
@@ -229,6 +354,14 @@
 <main class="container">
   <!-- التبويب 1: الإدخال السريع والسجل التسلسلي -->
   <section id="tab-entry">
+    <div class="scan-entry-strip">
+      <div>
+        <strong>📷 هل لديك صفحة سجل ورقي جاهزة؟</strong>
+        <span>ارفع صورة السجل لاستخراج جميع الحالات (الجنس، العمر، نوع الحالة، التشخيص، والملاحظات) دفعة واحدة ومراجعتها قبل الحفظ.</span>
+      </div>
+      <button class="btn-action btn-scan" onclick="openScanRegisterModal()">📷 جلب البيانات من صورة السجل</button>
+    </div>
+
     <div id="editModeBanner" class="edit-mode-banner hidden">
       <span id="editModeText">✏️ جاري تعديل حالة</span>
       <button class="btn-action btn-backup" onclick="cancelEditCase()">✖ إلغاء التعديل</button>
