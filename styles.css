@@ -228,8 +228,6 @@ table.morbidity-table th, table.morbidity-table td { border: 1px solid #000; pad
 .sr-file-input { position: fixed; top: -200px; left: -200px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .merge-file-err { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; border-radius: 8px; padding: 7px 10px; margin-bottom: 6px; font-size: 12px; line-height: 1.5; }
 
-/* App Footer */
-.app-footer { margin-top: auto; text-align: center; padding: 14px 12px; background: #0f172a; color: #e2e8f0; font-size: 13px; font-weight: 900; letter-spacing: 0.3px; border-top: 3px solid #0d9488; }
 
 /* Register Image AI Scanner & Review Modal */
 .btn-scan { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; }
@@ -427,4 +425,136 @@ table.morbidity-table th, table.morbidity-table td { border: 1px solid #000; pad
 .scan-elapsed-pill {
   color: #475569;
   font-size: 11px;
+}
+
+/* Header Circular About Button & Minimal Pro About Modal */
+.about-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.42);
+  background: rgba(255,255,255,0.18);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 900;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s, transform 0.15s;
+}
+.about-icon-btn:hover { background: rgba(255,255,255,0.3); }
+.about-icon-btn:active { transform: scale(0.93); }
+
+.about-modal-card {
+  max-width: 410px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 20px 45px rgba(15,23,42,0.35);
+}
+.about-hero {
+  background: linear-gradient(135deg, #0f766e, #0d9488);
+  color: #fff;
+  padding: 22px 20px 18px;
+  text-align: center;
+  position: relative;
+}
+.about-close-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.35);
+  background: rgba(255,255,255,0.16);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 900;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.about-close-btn:hover { background: rgba(255,255,255,0.28); }
+.about-app-name {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.2px;
+  margin-bottom: 7px;
+  padding: 0 24px;
+}
+.about-platform-pill {
+  display: inline-block;
+  background: rgba(255,255,255,0.18);
+  border: 1px solid rgba(255,255,255,0.32);
+  color: #f0fdfa;
+  padding: 3px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+}
+.about-body {
+  padding: 22px 22px 18px;
+  text-align: center;
+  background: #fff;
+}
+.about-role-label {
+  font-size: 11.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  color: #0d9488;
+  margin-bottom: 5px;
+}
+.about-dev-name {
+  font-size: 19px;
+  font-weight: 900;
+  color: #0f172a;
+  margin-bottom: 12px;
+}
+.about-email-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: #f8fafc;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 6px 10px 6px 12px;
+  max-width: 100%;
+}
+.about-email-link {
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 800;
+  text-decoration: none;
+  word-break: break-all;
+}
+.about-email-link:hover { text-decoration: underline; }
+.about-copy-btn {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  border-radius: 7px;
+  padding: 4px 7px;
+  font-size: 12px;
+  cursor: pointer;
+  line-height: 1;
+  transition: background 0.15s;
+}
+.about-copy-btn:hover { background: #e2e8f0; }
+.about-copy-btn:active { transform: scale(0.94); }
+.about-divider {
+  border: none;
+  border-top: 1px solid #e2e8f0;
+  margin: 18px 0 12px;
+}
+.about-copyright {
+  font-size: 12px;
+  font-weight: 700;
+  color: #64748b;
 }
