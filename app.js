@@ -15,7 +15,8 @@ const KEYS = {
   GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
   GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1',
   GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1',
-  GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1'
+  GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1',
+  GEMINI_THINKING_CACHE: 'ECHO23028_GEMINI_THINKING_CACHE_V1'
 };
 
 let deviceId = '';
@@ -3065,31 +3066,72 @@ function extractTextPartsFromGeminiChunk(chunkObj) {
   return { outText, hasThought };
 }
 
+function getThinkingPresetMap() {
+  return {
+    minimal: { thinkingLevel: 'minimal' },
+    low: { thinkingLevel: 'low' },
+    budget0: { thinkingBudget: 0 },
+    budget512: { thinkingBudget: 512 },
+    budget1024: { thinkingBudget: 1024 },
+    none: null
+  };
+}
+
+function getCachedThinkingPreset(modelName, modeKey) {
+  try {
+    const cache = JSON.parse(localStorage.getItem(KEYS.GEMINI_THINKING_CACHE) || '{}');
+    const val = cache && cache[`${modelName}__${modeKey}`];
+    if (val && Object.prototype.hasOwnProperty.call(getThinkingPresetMap(), val)) return val;
+  } catch (e) {}
+  return '';
+}
+
+function saveCachedThinkingPreset(modelName, modeKey, presetKey) {
+  try {
+    const cache = JSON.parse(localStorage.getItem(KEYS.GEMINI_THINKING_CACHE) || '{}');
+    cache[`${modelName}__${modeKey}`] = presetKey;
+    localStorage.setItem(KEYS.GEMINI_THINKING_CACHE, JSON.stringify(cache));
+  } catch (e) {}
+}
+
+function buildThinkingPresetQueue(cleanModel, isFast) {
+  const modeKey = isFast ? 'fast' : 'accurate';
+  const isGen3Plus = /^gemini-(?:[3-9]|flash-latest|pro-latest)/i.test(cleanModel);
+  const baseOrder = isFast
+    ? (isGen3Plus ? ['minimal', 'low', 'budget0', 'none'] : ['budget0', 'minimal', 'low', 'none'])
+    : (isGen3Plus ? ['low', 'budget1024', 'none'] : ['budget1024', 'low', 'none']);
+
+  const cached = getCachedThinkingPreset(cleanModel, modeKey);
+  const out = [];
+  if (cached) out.push(cached);
+  baseOrder.forEach(k => { if (!out.includes(k)) out.push(k); });
+  return { modeKey, order: out };
+}
+
 async function callGeminiStreamOrFallback(apiKey, modelName, baseBody, thinkingBudget, signal, onStreamEvent) {
   const cleanModel = String(modelName || '').replace(/^models\//, '').trim();
   const canStream = typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
+  const isFast = thinkingBudget === 0;
+  const presetMap = getThinkingPresetMap();
+  const { modeKey, order: presetOrder } = buildThinkingPresetQueue(cleanModel, isFast);
 
-  const makeReqBody = (thinkingCfg) => {
-    const reqBody = {
+  const makeReqBody = (thinkingCfg, includeJsonMime) => {
+    const genCfg = { temperature: 0.1 };
+    if (includeJsonMime) genCfg.responseMimeType = 'application/json';
+    if (thinkingCfg) genCfg.thinkingConfig = thinkingCfg;
+    return {
       contents: baseBody.contents,
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json'
-      }
+      generationConfig: genCfg
     };
-    if (thinkingCfg) {
-      reqBody.generationConfig.thinkingConfig = thinkingCfg;
-    }
-    return reqBody;
   };
 
-  const runOnce = async (thinkingCfg, useStream) => {
+  const runOnce = async (thinkingCfg, includeJsonMime, useStream) => {
     const methodPath = useStream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:${methodPath}key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(makeReqBody(thinkingCfg)),
+      body: JSON.stringify(makeReqBody(thinkingCfg, includeJsonMime)),
       signal
     });
 
@@ -3149,24 +3191,34 @@ async function callGeminiStreamOrFallback(apiKey, modelName, baseBody, thinkingB
   };
 
   const executeWithThinkingFallback = async (useStream) => {
-    try {
-      return await runOnce({ thinkingBudget }, useStream);
-    } catch (err) {
-      if (err && err.name === 'AbortError') throw err;
-      const msg = String((err && err.message) || '');
-      if (err && err.status === 400 && /thinking/i.test(msg)) {
-        try {
-          return await runOnce(thinkingBudget === 0 ? { thinkingLevel: 'minimal' } : { thinkingLevel: 'low' }, useStream);
-        } catch (err2) {
-          if (err2 && err2.name === 'AbortError') throw err2;
-          if (err2 && err2.status === 400 && /thinking/i.test(String(err2.message || ''))) {
-            return await runOnce(null, useStream);
-          }
-          throw err2;
+    let lastErr = null;
+    for (let i = 0; i < presetOrder.length; i++) {
+      const presetKey = presetOrder[i];
+      const cfg = presetMap[presetKey];
+      try {
+        const res = await runOnce(cfg, true, useStream);
+        saveCachedThinkingPreset(cleanModel, modeKey, presetKey);
+        return res;
+      } catch (err) {
+        if (err && err.name === 'AbortError') throw err;
+        lastErr = err;
+        const msg = String((err && err.message) || '');
+        // إذا كان الخطأ 400 (مثل Request contains an invalid argument) نجرب الإعداد التالي تلقائياً
+        const isApiKeyErr = /(api key|api_key|permission|quota|billing)/i.test(msg);
+        if (err && err.status === 400 && !isApiKeyErr) {
+          continue;
         }
+        throw err;
       }
-      throw err;
     }
+
+    // محاولة أخيرة بدون responseMimeType إذا كان النموذج يرفضها مع الصور
+    if (lastErr && lastErr.status === 400 && !/(api key|api_key|permission|quota|billing)/i.test(String(lastErr.message || ''))) {
+      const res = await runOnce(null, false, useStream);
+      saveCachedThinkingPreset(cleanModel, modeKey, 'none');
+      return res;
+    }
+    throw lastErr;
   };
 
   if (canStream) {
