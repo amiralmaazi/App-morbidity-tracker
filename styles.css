@@ -347,3 +347,84 @@ table.morbidity-table th, table.morbidity-table td { border: 1px solid #000; pad
 @media (max-width: 640px) {
   .scan-mode-tabs { grid-template-columns: 1fr; }
 }
+
+/* Scan Progress Bar & Live ETA Panel */
+.scan-progress-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1.5px solid #818cf8;
+  box-shadow: 0 2px 6px rgba(79,70,229,0.08);
+}
+.scan-prog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.scan-stage-lbl {
+  font-size: 12px;
+  font-weight: 900;
+  color: #1e1b4b;
+}
+.scan-pct-badge {
+  background: #4f46e5;
+  color: #fff;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 900;
+  font-family: monospace;
+  min-width: 44px;
+  text-align: center;
+}
+.scan-prog-track {
+  width: 100%;
+  height: 12px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.scan-prog-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4f46e5, #0d9488, #4f46e5);
+  background-size: 200% 100%;
+  transition: width 0.35s ease;
+  animation: scanBarFlow 1.6s linear infinite;
+}
+@keyframes scanBarFlow {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+.scan-prog-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.scan-eta-pill {
+  background: #ede9fe;
+  color: #5b21b6;
+  border: 1px solid #c4b5fd;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.scan-live-rows {
+  background: #ccfbf1;
+  color: #0f766e;
+  border: 1px solid #5eead4;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.scan-elapsed-pill {
+  color: #475569;
+  font-size: 11px;
+}
