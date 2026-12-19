@@ -13,7 +13,7 @@ const KEYS = {
   MEMBER_NAME: 'ECHO23028_MEMBER_NAME_V1',
   CYCLES: 'ECHO23028_CYCLES_V1',
   GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
-  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1',
+  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V2',
   GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1',
   GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1',
   GEMINI_THINKING_CACHE: 'ECHO23028_GEMINI_THINKING_CACHE_V1'
@@ -2398,8 +2398,8 @@ function getSavedGeminiApiKey() {
 }
 
 const DEFAULT_GEMINI_MODELS = [
-  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (الأسرع - موصى به)' },
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (دقة أعلى للخط الصعب)' }
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (الافتراضي - سريع ودقيق)' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (بديل خفيف)' }
 ];
 
 const DEPRECATED_GEMINI_MODELS = new Set([
@@ -2415,12 +2415,12 @@ function getSavedGeminiModel() {
   try {
     let saved = (localStorage.getItem(KEYS.GEMINI_MODEL) || '').trim();
     if (!saved || DEPRECATED_GEMINI_MODELS.has(saved)) {
-      saved = 'gemini-3.5-flash-lite';
+      saved = 'gemini-3.8-flash';
       localStorage.setItem(KEYS.GEMINI_MODEL, saved);
     }
     return saved;
   } catch (e) {
-    return 'gemini-3.5-flash-lite';
+    return 'gemini-3.8-flash';
   }
 }
 
@@ -2488,8 +2488,9 @@ async function fetchAvailableGeminiModels(showFeedback) {
     usable.sort((a, b) => {
       const score = id => {
         let s = 0;
+        if (id === 'gemini-3.8-flash') s += 30;
         if (/flash/i.test(id)) s += 55;
-        if (/lite/i.test(id)) s += 10;
+        if (/lite/i.test(id)) s -= 5;
         if (/pro/i.test(id)) s += 25;
         const ver = id.match(/gemini-(\d+(?:\.\d+)?)/i);
         if (ver) s += parseFloat(ver[1]) * 10;
@@ -2560,7 +2561,7 @@ function toggleGeminiKeyVisibility() {
 
 function saveGeminiApiSettings(silent) {
   const key = (document.getElementById('geminiApiKeyInput').value || '').trim();
-  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.5-flash-lite').trim();
+  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.8-flash').trim();
   try {
     if (key) localStorage.setItem(KEYS.GEMINI_KEY, key);
     else localStorage.removeItem(KEYS.GEMINI_KEY);
@@ -2967,7 +2968,7 @@ function getSavedScanTimingStats(modeKey) {
   try {
     const raw = JSON.parse(localStorage.getItem(KEYS.GEMINI_SCAN_STATS) || '{}');
     const st = raw && raw[modeKey];
-    if (st && st.avgMs >= 3000 && st.avgMs <= 58000) {
+    if (st && st.avgMs >= 3000 && st.avgMs <= 115000) {
       return {
         avgMs: Number(st.avgMs) || defaults.avgMs,
         avgRows: Math.max(5, Number(st.avgRows) || defaults.avgRows)
@@ -2981,7 +2982,7 @@ function recordScanTimingStats(modeKey, actualMs, rowCount) {
   try {
     const raw = JSON.parse(localStorage.getItem(KEYS.GEMINI_SCAN_STATS) || '{}');
     const prev = getSavedScanTimingStats(modeKey);
-    const clampedMs = Math.min(55000, Math.max(3000, actualMs));
+    const clampedMs = Math.min(110000, Math.max(3000, actualMs));
     const nextAvgMs = Math.round(prev.avgMs * 0.6 + clampedMs * 0.4);
     const nextAvgRows = rowCount > 0 ? Math.round(prev.avgRows * 0.65 + rowCount * 0.35) : prev.avgRows;
     raw[modeKey] = { avgMs: nextAvgMs, avgRows: Math.max(5, nextAvgRows) };
@@ -3345,7 +3346,7 @@ async function runGeminiRegisterScan() {
   const timeoutHandle = setTimeout(() => {
     timedOut = true;
     if (activeScanAbortController) activeScanAbortController.abort();
-  }, 60000);
+  }, 120000);
 
   const baseBody = {
     contents: [{
@@ -3358,7 +3359,7 @@ async function runGeminiRegisterScan() {
 
   try {
     const tried = new Set();
-    const queue = [selectedModel, 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+    const queue = [selectedModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
     let fetchedLiveList = false;
     let successResult = null;
     let lastError = null;
@@ -3395,7 +3396,7 @@ async function runGeminiRegisterScan() {
         break;
       } catch (err) {
         if (err && err.name === 'AbortError') {
-          throw new Error(timedOut ? 'انتهت مهلة الاتصال (60 ثانية) — جرّب «وضع السرعة الفائقة» أو تحقق من سرعة الإنترنت' : 'تم إلغاء عملية الاستخراج');
+          throw new Error(timedOut ? 'انتهت مهلة الاتصال (120 ثانية) — جرّب «وضع السرعة الفائقة» أو تحقق من سرعة الإنترنت' : 'تم إلغاء عملية الاستخراج');
         }
         lastError = err;
         const msg = String(err.message || '');
