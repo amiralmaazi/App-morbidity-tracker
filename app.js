@@ -11,7 +11,9 @@ const KEYS = {
   PINS: 'ECHO23028_PINS_V2',
   DEVICE_ID: 'ECHO23028_DEVICE_ID_V1',
   MEMBER_NAME: 'ECHO23028_MEMBER_NAME_V1',
-  CYCLES: 'ECHO23028_CYCLES_V1'
+  CYCLES: 'ECHO23028_CYCLES_V1',
+  GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
+  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1'
 };
 
 let deviceId = '';
@@ -2366,6 +2368,680 @@ function restoreFromText() {
     applyBatchRestoredSources([{ name: 'نص ملصق من الحافظة', parsed }], []);
   } catch (err) {
     showToast('⚠️ ' + (err.message || 'النص الملصق غير صالح (تأكد من نسخ كود JSON كاملاً)'));
+  }
+}
+
+
+// -------------------- استخراج الحالات من صورة السجل الورقي (Gemini Vision + استيراد سريع) --------------------
+let scanImageBase64 = '';
+let scanImageMime = 'image/jpeg';
+let scanReviewRows = [];
+
+function escapeHtmlAttr(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getSavedGeminiApiKey() {
+  try { return (localStorage.getItem(KEYS.GEMINI_KEY) || '').trim(); } catch (e) { return ''; }
+}
+
+function getSavedGeminiModel() {
+  try { return (localStorage.getItem(KEYS.GEMINI_MODEL) || 'gemini-2.5-flash').trim(); } catch (e) { return 'gemini-2.5-flash'; }
+}
+
+function updateScanApiStatusUI() {
+  const key = getSavedGeminiApiKey();
+  const badge = document.getElementById('scanApiStatusBadge');
+  if (!badge) return;
+  if (key) {
+    badge.textContent = '✅ محفوظ (' + key.slice(0, 6) + '...)';
+    badge.style.background = '#0f766e';
+  } else {
+    badge.textContent = 'غير مضبوط';
+    badge.style.background = '#475569';
+  }
+}
+
+function openScanRegisterModal() {
+  const workDate = document.getElementById('workDate').value || new Date().toISOString().split('T')[0];
+  const dtInput = document.getElementById('scanTargetDate');
+  if (dtInput) dtInput.value = workDate;
+
+  const keyInput = document.getElementById('geminiApiKeyInput');
+  if (keyInput) keyInput.value = getSavedGeminiApiKey();
+  const modelSel = document.getElementById('geminiModelSelect');
+  if (modelSel) modelSel.value = getSavedGeminiModel();
+
+  updateScanApiStatusUI();
+  openModal('scanRegisterModal');
+}
+
+function switchScanMode(mode) {
+  const isApi = mode !== 'paste';
+  document.getElementById('scanModeApi').classList.toggle('hidden', !isApi);
+  document.getElementById('scanModePaste').classList.toggle('hidden', isApi);
+  document.getElementById('scanTabBtnApi').classList.toggle('active', isApi);
+  document.getElementById('scanTabBtnPaste').classList.toggle('active', !isApi);
+}
+
+function toggleGeminiKeyVisibility() {
+  const inp = document.getElementById('geminiApiKeyInput');
+  if (!inp) return;
+  inp.type = inp.type === 'password' ? 'text' : 'password';
+}
+
+function saveGeminiApiSettings() {
+  const key = (document.getElementById('geminiApiKeyInput').value || '').trim();
+  const model = (document.getElementById('geminiModelSelect').value || 'gemini-2.5-flash').trim();
+  try {
+    if (key) localStorage.setItem(KEYS.GEMINI_KEY, key);
+    else localStorage.removeItem(KEYS.GEMINI_KEY);
+    localStorage.setItem(KEYS.GEMINI_MODEL, model);
+  } catch (e) {}
+  updateScanApiStatusUI();
+  showToast(key ? '✅ تم حفظ مفتاح Gemini API وإعدادات النموذج في جهازك' : '🗑️ تم مسح مفتاح Gemini API');
+}
+
+function renderCanvasToScanPreview(imgObj, rotationDeg) {
+  const maxSide = 2048;
+  const rot = ((rotationDeg % 360) + 360) % 360;
+  const swap = (rot === 90 || rot === 270);
+  let w = imgObj.naturalWidth || imgObj.width;
+  let h = imgObj.naturalHeight || imgObj.height;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  w = Math.max(1, Math.round(w * scale));
+  h = Math.max(1, Math.round(h * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = swap ? h : w;
+  canvas.height = swap ? w : h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.drawImage(imgObj, -w / 2, -h / 2, w, h);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+  scanImageBase64 = dataUrl.split(',')[1] || '';
+  scanImageMime = 'image/jpeg';
+
+  const previewImg = document.getElementById('scanPreviewImg');
+  if (previewImg) previewImg.src = dataUrl;
+  document.getElementById('scanImagePreviewWrap').classList.remove('hidden');
+}
+
+function handleRegisterImageSelected(e) {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+
+  const NativeReader = (window.FileReader && window.FileReader.REAL_READER) ? window.FileReader.REAL_READER : window.FileReader;
+  const reader = new NativeReader();
+  reader.onload = ev => {
+    const img = new Image();
+    img.onload = () => {
+      renderCanvasToScanPreview(img, 0);
+      showToast('✅ تم تجهيز صورة السجل — اضغط «استخراج جميع الحالات الآن»');
+    };
+    img.onerror = () => showToast('⚠️ تعذر فتح الصورة المختارة');
+    img.src = ev.target.result;
+  };
+  reader.onerror = () => showToast('⚠️ تعذر قراءة ملف الصورة');
+  reader.readAsDataURL(file);
+}
+
+function rotateScanPreview(deltaDeg) {
+  if (!scanImageBase64) return;
+  const img = new Image();
+  img.onload = () => renderCanvasToScanPreview(img, deltaDeg);
+  img.src = `data:${scanImageMime};base64,${scanImageBase64}`;
+}
+
+function clearScanPreview() {
+  scanImageBase64 = '';
+  const img = document.getElementById('scanPreviewImg');
+  if (img) img.src = '';
+  document.getElementById('scanImagePreviewWrap').classList.add('hidden');
+}
+
+function buildRegisterExtractionPrompt() {
+  const diagRefList = DIAGNOSES.map(d => `${d.id}: ${d.name}`).join('\n');
+  return [
+    'أنت مساعد طبي متخصص في تفريغ السجل الورقي اليومي للعيادات الخارجية إلى نظام ترصد الأمراض ECHO 23028.',
+    'الصورة المرفقة لجدول سجل طبي ورقي مكتوب بخط اليد (قد يكون الجدول مصوّراً أفقياً أو عمودياً — اقرأه بالاتجاه الصحيح من اليمين إلى اليسار).',
+    '',
+    'أعمدة السجل وقواعد الاستخراج الصارمة:',
+    '1. استخرج كل صف ممتلئ ببيانات مريض (وتجاهل الصفوف الفارغة تماماً).',
+    '2. تجاهل تماماً الأعمدة التالية ولا تُدرجها في النتيجة: (م)، (تاريخ الزيارة)، (إسم المريض)، (العنوان / محل الإقامة)، (الإحالة إن قررت)، (فرز التغذية).',
+    '3. الخانات المطلوبة فقط لكل صف:',
+    '   - gender: من عمود «الجنس» المقسّم إلى (ذكر / أنثى). إذا كانت العلامة في عمود ذكر اكتب "Male"، وإذا في أنثى اكتب "Female".',
+    '   - rawAge: نص العمر كما هو مكتوب في عمود «العمر» (مثال: "4 شهور" أو "25" أو "70 سنة").',
+    '   - ageGroup: حوّل العمر بدقة إلى إحدى الفئات الست الرسمية فقط: "0-6 months", "7-59 months", "5-14 years", "15-18 years", "19-49 years", ">= 50 years".',
+    '   - elderly65: ضع true فقط إذا كان العمر أكبر من 65 سنة، وإلا false.',
+    '   - caseType: من عمود «نوع الحالة» المقسّم إلى (جديدة / سابقة). جديدة = "New"، سابقة = "Follow up".',
+    '   - rawDiag: نص التشخيص كما هو مكتوب بخط اليد في عمود «التشخيص» (عربي أو إنجليزي أو اختصار طبي).',
+    '   - diagId: أقرب رقم تشخيص صحيح (1 إلى 55) من القائمة الرسمية أدناه مع احترام قيود العمر والجنس (#14 فقط لعمر 0-6 months، #48 و#49 فقط للإناث >= 5 سنوات، #54 فقط للأطفال <5 سنوات أو الإناث 5-49 سنة).',
+    '   - rawNote: النص المكتوب في عمود «ملاحظات» (اتركه "" إذا كان فارغاً).',
+    '   - specialGroup: استخرج الفئة الخاصة من عمود «ملاحظات» فقط: إذا كانت خانة الملاحظات فارغة ضع "Host" تلقائياً؛ وإذا وُجدت كلمة تدل على نازح ضع "IDPs"؛ أو مهاجر/لاجئ ضع "Migrants"؛ أو إعاقة/معاق ضع "Disability"؛ وإلا "Host".',
+    '   - confidence: "high" إذا كانت القراءة واضحة، أو "low" إذا كان الخط غير واضح ويحتاج مراجعة الطبيب.',
+    '',
+    'قائمة التشخيصات الرسمية (1 إلى 55):',
+    diagRefList,
+    '',
+    'أعد النتيجة بصيغة JSON Array صالحة فقط بدون أي شرح أو نص إضافي قبلها أو بعدها، وفق هذا الشكل بالضبط:',
+    '[{"gender":"Female","rawAge":"3 سنوات","ageGroup":"7-59 months","elderly65":false,"caseType":"New","rawDiag":"URTI","diagId":1,"rawNote":"","specialGroup":"Host","confidence":"high"}]'
+  ].join('\n');
+}
+
+function copyRegisterPromptToClipboard() {
+  const promptText = buildRegisterExtractionPrompt();
+  const fallbackCopy = () => {
+    const ta = document.createElement('textarea');
+    ta.value = promptText;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand('copy'); showToast('📋 تم نسخ أمر الاستخراج — أرسله مع صورة السجل في Gemini'); }
+    catch (e) { showToast('⚠️ تعذر النسخ التلقائي'); }
+    document.body.removeChild(ta);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(promptText)
+      .then(() => showToast('📋 تم نسخ أمر الاستخراج — أرسله مع صورة السجل في Gemini'))
+      .catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
+}
+
+function normalizeDigitsToAscii(str) {
+  return String(str ?? '')
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+}
+
+function parseRawAgeToEchoGroup(rawAge, aiAgeGroup, aiElderly65) {
+  const s = normalizeDigitsToAscii(rawAge).toLowerCase().trim();
+  const validGroups = AGE_GROUPS;
+
+  if (s) {
+    if (/(رضيع|مولود|حديث\s*ولاد|neonate|newborn)/.test(s)) {
+      return { ageGroup: '0-6 months', elderly65: false };
+    }
+    if (/(نصف\s*سنة|نص\s*سنة|نصف\s*عام)/.test(s)) {
+      return { ageGroup: '0-6 months', elderly65: false };
+    }
+    if (/(سنة\s*ونصف|سنه\s*ونص|سنتين|سنتان|عامين|عامان)/.test(s)) {
+      return { ageGroup: '7-59 months', elderly65: false };
+    }
+
+    const numM = s.match(/(\d+(?:\.\d+)?)/);
+    if (numM) {
+      const val = parseFloat(numM[1]);
+      if (/(يوم|ايام|أيام|\bd\b|\bday|\bdays|اسبوع|أسبوع|اسابيع|أسابيع|\bw\b|\bwk|\bweek)/.test(s)) {
+        return { ageGroup: '0-6 months', elderly65: false };
+      }
+      if (/(شهر|شهور|اشهر|أشهر|\bش\b|\bm\b|\bmo\b|\bmos\b|\bmonth|\bmonths)/.test(s) && !/(سنة|سنه|سنوات|عام|\by\b|\byr|\byear)/.test(s)) {
+        if (val <= 6) return { ageGroup: '0-6 months', elderly65: false };
+        if (val <= 59) return { ageGroup: '7-59 months', elderly65: false };
+        const yrs = val / 12;
+        if (yrs <= 14) return { ageGroup: '5-14 years', elderly65: false };
+        if (yrs <= 18) return { ageGroup: '15-18 years', elderly65: false };
+        if (yrs <= 49) return { ageGroup: '19-49 years', elderly65: false };
+        return { ageGroup: '>= 50 years', elderly65: yrs > 65 };
+      }
+      if (val <= 0.5) return { ageGroup: '0-6 months', elderly65: false };
+      if (val < 5) return { ageGroup: '7-59 months', elderly65: false };
+      if (val <= 14) return { ageGroup: '5-14 years', elderly65: false };
+      if (val <= 18) return { ageGroup: '15-18 years', elderly65: false };
+      if (val <= 49) return { ageGroup: '19-49 years', elderly65: false };
+      return { ageGroup: '>= 50 years', elderly65: val > 65 };
+    }
+  }
+
+  const aiClean = String(aiAgeGroup || '').trim();
+  if (validGroups.includes(aiClean)) {
+    return { ageGroup: aiClean, elderly65: Boolean(aiElderly65) && aiClean === '>= 50 years' };
+  }
+  return { ageGroup: '19-49 years', elderly65: Boolean(aiElderly65) };
+}
+
+function parseSpecialGroupFromNote(rawNote, aiSpecialGroup) {
+  const n = String(rawNote || '').toLowerCase().trim();
+  if (n && n !== '-' && n !== '—' && n !== 'لا يوجد' && n !== 'لايوجد') {
+    if (/(نازح|نزوح|مخيم|idp|displaced)/.test(n)) return 'IDPs';
+    if (/(مهاجر|هجرة|هجر|لاجئ|اثيوبي|إثيوبي|صومالي|أجنبي|اجنبي|migrant|refugee)/.test(n)) return 'Migrants';
+    if (/(اعاق|إعاق|معاق|ذوي|مقعد|كفيف|أصم|اصم|شلل\s*دائم|disab|pwd)/.test(n)) return 'Disability';
+    if (/(مضيف|مقيم|محلي|host)/.test(n)) return 'Host';
+  }
+  const aiG = String(aiSpecialGroup || '').toLowerCase().trim();
+  if (aiG.includes('idp') || aiG.includes('نازح')) return 'IDPs';
+  if (aiG.includes('mig') || aiG.includes('مهاجر')) return 'Migrants';
+  if (aiG.includes('dis') || aiG.includes('اعاق') || aiG.includes('إعاق')) return 'Disability';
+  return 'Host';
+}
+
+const DIAG_KEYWORD_RULES = [
+  { id: 1, re: /(\burti\b|upper\s*resp|common\s*cold|pharyngitis|tonsillitis|rhinitis|sinusitis|otitis|نزلة\s*برد|زكام|رشح|التهاب\s*(حلق|لوز|اذن|أذن|انف|أنف)|تنفسي\s*علوي)/i },
+  { id: 2, re: /(\blrti\b|lower\s*resp|pneumonia|bronchitis|bronchiolitis|التهاب\s*(رئوي|شعب|قصبات|صدر)|تنفسي\s*سفلي)/i },
+  { id: 3, re: /(\bili\b|influenza|\bflu\b|انفلونزا|إنفلونزا)/i },
+  { id: 4, re: /(\bsari\b|severe\s*acute\s*resp)/i },
+  { id: 5, re: /(covid|كوفيد|كورونا)/i },
+  { id: 6, re: /(pertussis|whooping|سعال\s*ديكي)/i },
+  { id: 7, re: /(diphtheria|دفتيريا|خناق)/i },
+  { id: 8, re: /(\bawd\b|cholera|watery\s*diarrh|كوليرا|اسهال\s*مائي|إسهال\s*مائي)/i },
+  { id: 10, re: /(bloody\s*diarrh|dysentery|اسهال\s*دموي|إسهال\s*دموي|زحار|ديزنتاريا)/i },
+  { id: 9, re: /(\bage\b|\badd\b|gastroenteritis|acute\s*diarrh|diarrhea|diarrhoea|نزلة\s*معوية|اسهال|إسهال)/i },
+  { id: 11, re: /(\bafp\b|flaccid\s*paralysis|شلل\s*رخو)/i },
+  { id: 12, re: /(measles|حصبة|حصبه)/i },
+  { id: 13, re: /(hepatitis|jaundice|التهاب\s*كبد|يرقان|صفار)/i },
+  { id: 14, re: /(tetanus|كزاز)/i },
+  { id: 15, re: /(mumps|نكاف)/i },
+  { id: 16, re: /(malaria|ملاريا)/i },
+  { id: 17, re: /(dengue|ضنك)/i },
+  { id: 18, re: /(haemorrhagic|hemorrhagic|حمى\s*نزفية)/i },
+  { id: 19, re: /(typhoid|paratyphoid|تيفوئيد|تيفود)/i },
+  { id: 20, re: /(brucell|مالطية|بروسيلا)/i },
+  { id: 21, re: /(meningitis|سحايا)/i },
+  { id: 22, re: /(\btb\b|tuberculosis|سل\s*رئوي|السل|درن)/i },
+  { id: 23, re: /(leishman|لشمانيا)/i },
+  { id: 24, re: /(schisto|بلهارسيا)/i },
+  { id: 25, re: /(rabies|سعار)/i },
+  { id: 26, re: /(chicken\s*pox|varicella|جدري|عنقز)/i },
+  { id: 27, re: /(scabies|pediculosis|lice|جرب|قمل)/i },
+  { id: 28, re: /(\bhiv\b|\baids\b|ايدز|إيدز)/i },
+  { id: 29, re: /(guinea\s*worm)/i },
+  { id: 30, re: /(abscess|cellulitis|impetigo|tinea|fungal|pyoderma|boil|furuncle|خراج|دمل|فطريات|عدوى\s*جلدية|التهاب\s*جلد)/i },
+  { id: 31, re: /(conjunctivitis|eye\s*infect|رمد|التهاب\s*(عين|ملتحمة))/i },
+  { id: 32, re: /(worm|helminth|giardia|amoeb|ameb|parasit|ديدان|أميبا|اميبا|جيارديا|طفيليات)/i },
+  { id: 33, re: /(\buti\b|urinary\s*tract|cystitis|pyelonephritis|التهاب\s*(مسالك|بول)|مسالك\s*بولية)/i },
+  { id: 35, re: /(anemia|anaemia|فقر\s*دم|انيميا|أنيميا)/i },
+  { id: 36, re: /(eczema|dermatitis|urticaria|psoriasis|allergy|rash|اكزيما|إكزيما|حساسية\s*جلد|طفح\s*جلدي|حكة)/i },
+  { id: 37, re: /(cataract|eye\s*disease|ضعف\s*نظر|امراض\s*عيون)/i },
+  { id: 38, re: /(dental|tooth|caries|gingivitis|اسنان|أسنان|ضرس|لثة|تسوس)/i },
+  { id: 39, re: /(gastritis|\bpud\b|\bgerd\b|peptic|dyspepsia|ulcer|heartburn|قرحة|التهاب\s*معدة|حموضة|معدة|قولون)/i },
+  { id: 40, re: /(renal|kidney|nephro|stone|colic|كلى|كلوي|حصوة)/i },
+  { id: 41, re: /(heart|\bihd\b|\bchf\b|cardiac|قلب)/i },
+  { id: 42, re: /(\bhtn\b|hypertension|ارتفاع\s*ضغط|ضغط\s*دم|ضغط)/i },
+  { id: 43, re: /(\bdm\b|diabetes|سكري|سكر)/i },
+  { id: 44, re: /(asthma|ربو|حساسية\s*صدر)/i },
+  { id: 45, re: /(\bcopd\b|chronic\s*obstructive|انسداد\s*رئوي)/i },
+  { id: 46, re: /(\bmsk\b|arthritis|back\s*pain|\blbp\b|myalgia|arthralgia|osteoarth|مفاصل|ظهر|روماتيزم|عضلات|عظام)/i },
+  { id: 48, re: /(\banc\b|pregnan|hyperemesis|eclampsia|abortion|miscarriage|حمل|حامل|اجهاض|إجهاض|وحم)/i },
+  { id: 49, re: /(\bgyn\b|gynec|vaginitis|\bpid\b|dysmenorrhea|menorrhagia|leukorrhea|نسائية|افرازات|إفرازات|دورة\s*شهرية)/i },
+  { id: 50, re: /(wound|injury|trauma|laceration|fracture|sprain|جرح|اصابة|إصابة|كسر|رضوض|حادث)/i },
+  { id: 51, re: /(burn|حرق|حروق)/i },
+  { id: 52, re: /(bite|scorpion|snake|لدغة|عضة|عقرب|ثعبان)/i },
+  { id: 53, re: /(mental|depression|anxiety|psychosis|epilepsy|نفسي|اكتئاب|قلق|صرع)/i },
+  { id: 54, re: /(\bsam\b|\bmam\b|malnutrition|سوء\s*تغذية|هزال)/i }
+];
+
+function resolveDiagnosisIdFromText(aiDiagId, rawDiag) {
+  const numId = Number(aiDiagId);
+  if (Number.isInteger(numId) && numId >= 1 && numId <= 55) {
+    return { diagId: numId, matched: true };
+  }
+  const txt = String(rawDiag || '').trim();
+  if (txt) {
+    const exact = DIAGNOSES.find(d => d.name.toLowerCase() === txt.toLowerCase());
+    if (exact) return { diagId: exact.id, matched: true };
+    for (const rule of DIAG_KEYWORD_RULES) {
+      if (rule.re.test(txt)) return { diagId: rule.id, matched: true };
+    }
+  }
+  return { diagId: 55, matched: false };
+}
+
+function normalizeScannedRow(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const rawGen = String(raw.gender ?? raw['الجنس'] ?? '').toLowerCase().trim();
+  let gender = 'Female';
+  let genUnclear = false;
+  if (/^(m|male|ذكر|ذ)/.test(rawGen)) gender = 'Male';
+  else if (/^(f|female|انثى|أنثى|أ|ا)/.test(rawGen)) gender = 'Female';
+  else genUnclear = true;
+
+  const rawAge = String(raw.rawAge ?? raw.age ?? raw['العمر'] ?? '').trim();
+  const ageRes = parseRawAgeToEchoGroup(rawAge, raw.ageGroup, raw.elderly65);
+
+  const rawType = String(raw.caseType ?? raw.type ?? raw['نوع الحالة'] ?? 'New').toLowerCase().trim();
+  const caseType = /(follow|fu|old|repeat|سابق|متابع|متكرر)/.test(rawType) ? 'Follow up' : 'New';
+
+  const rawNote = String(raw.rawNote ?? raw.note ?? raw.notes ?? raw['ملاحظات'] ?? '').trim();
+  const specialGroup = parseSpecialGroupFromNote(rawNote, raw.specialGroup);
+
+  const rawDiag = String(raw.rawDiag ?? raw.diagnosis ?? raw.diagName ?? raw['التشخيص'] ?? '').trim();
+  const diagRes = resolveDiagnosisIdFromText(raw.diagId, rawDiag);
+
+  const lowConf = String(raw.confidence || '').toLowerCase() === 'low' || genUnclear || !diagRes.matched;
+
+  return {
+    checked: true,
+    gender,
+    rawAge,
+    ageGroup: ageRes.ageGroup,
+    elderly65: ageRes.elderly65,
+    caseType,
+    rawNote,
+    specialGroup,
+    rawDiag,
+    diagId: diagRes.diagId,
+    lowConf
+  };
+}
+
+function extractJsonArrayFromAiText(text) {
+  let cleaned = String(text || '').trim();
+  cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (e1) {
+    const startArr = cleaned.indexOf('[');
+    const endArr = cleaned.lastIndexOf(']');
+    if (startArr !== -1 && endArr > startArr) {
+      parsed = JSON.parse(cleaned.slice(startArr, endArr + 1));
+    } else {
+      const startObj = cleaned.indexOf('{');
+      const endObj = cleaned.lastIndexOf('}');
+      if (startObj !== -1 && endObj > startObj) {
+        parsed = JSON.parse(cleaned.slice(startObj, endObj + 1));
+      } else {
+        throw new Error('لم يتم العثور على مصفوفة JSON صالحة في النص');
+      }
+    }
+  }
+
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed.cases)) return parsed.cases;
+  if (parsed && Array.isArray(parsed.rows)) return parsed.rows;
+  if (parsed && Array.isArray(parsed.data)) return parsed.data;
+  if (parsed && Array.isArray(parsed.allCases)) return parsed.allCases;
+  throw new Error('صيغة JSON لا تحتوي على قائمة حالات');
+}
+
+function loadExtractedRowsIntoReview(rawArray) {
+  const normalized = (rawArray || []).map(normalizeScannedRow).filter(Boolean);
+  if (!normalized.length) {
+    showToast('⚠️ لم يتم العثور على أي حالات مكتوبة في السجل');
+    return;
+  }
+  scanReviewRows = normalized;
+  renderScanReviewTable();
+  const sec = document.getElementById('scanReviewSection');
+  sec.classList.remove('hidden');
+  setTimeout(() => { try { sec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {} }, 80);
+  showToast(`✅ تم استخراج ${normalized.length} حالة — راجعها واضغط «اعتماد وإضافة»`);
+}
+
+async function runGeminiRegisterScan() {
+  const apiKey = (document.getElementById('geminiApiKeyInput').value || '').trim() || getSavedGeminiApiKey();
+  const model = (document.getElementById('geminiModelSelect').value || getSavedGeminiModel()).trim();
+  if (!apiKey) {
+    showToast('⚠️ أدخل مفتاح Gemini API أولاً، أو استخدم تبويب «استيراد سريع بدون API»');
+    return;
+  }
+  if (!scanImageBase64) {
+    showToast('⚠️ اختر أو صوّر صفحة السجل الورقي أولاً');
+    return;
+  }
+  saveGeminiApiSettings();
+
+  const btn = document.getElementById('btnRunAiScan');
+  const prog = document.getElementById('scanProgressText');
+  btn.disabled = true;
+  btn.textContent = '⏳ جاري تحليل صورة السجل بالذكاء الاصطناعي...';
+  prog.classList.remove('hidden');
+  prog.textContent = `⏳ جاري قراءة الصفوف ومطابقة التشخيصات الـ 55 عبر ${model}...`;
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const body = {
+      contents: [{
+        parts: [
+          { text: buildRegisterExtractionPrompt() },
+          { inlineData: { mimeType: scanImageMime, data: scanImageBase64 } }
+        ]
+      }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      }
+    };
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const apiMsg = (data && data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
+      throw new Error(apiMsg);
+    }
+
+    const aiText = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts)
+      ? data.candidates[0].content.parts.map(p => p.text || '').join('\n')
+      : '';
+    if (!aiText.trim()) throw new Error('لم يُرجع النموذج أي نص — تأكد من وضوح الصورة وحاول مجدداً');
+
+    const rows = extractJsonArrayFromAiText(aiText);
+    prog.classList.add('hidden');
+    loadExtractedRowsIntoReview(rows);
+  } catch (err) {
+    prog.textContent = '⚠️ خطأ في الاستخراج: ' + (err.message || err);
+    showToast('⚠️ تعذر استخراج الحالات: ' + (err.message || err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '✨ استخراج جميع الحالات من الصورة الآن';
+  }
+}
+
+function parsePastedRegisterResult() {
+  const txt = (document.getElementById('scanPasteJsonArea').value || '').trim();
+  if (!txt) return showToast('⚠️ الصق نتيجة JSON من Gemini أولاً');
+  try {
+    const rows = extractJsonArrayFromAiText(txt);
+    loadExtractedRowsIntoReview(rows);
+  } catch (err) {
+    showToast('⚠️ تعذر قراءة النتيجة: ' + (err.message || 'تأكد من نسخ مصفوفة JSON كاملة'));
+  }
+}
+
+function renderScanReviewTable() {
+  const tbody = document.getElementById('scanReviewTbody');
+  const countEl = document.getElementById('scanReviewCount');
+  const warnBadge = document.getElementById('scanWarnCountBadge');
+  const commitBtn = document.getElementById('btnCommitScannedCases');
+  if (!tbody) return;
+
+  const diagOptionsHtml = DIAGNOSES.map(d => `<option value="${d.id}">#${d.id} ${escapeHtmlAttr(d.name)}</option>`).join('');
+  let warnCount = 0;
+  let checkedCount = 0;
+
+  tbody.innerHTML = scanReviewRows.map((row, idx) => {
+    const eligible = isDiagnosisCellAllowed(row.diagId, row.ageGroup, row.gender);
+    const hasWarn = !eligible || row.lowConf;
+    if (hasWarn) warnCount++;
+    if (row.checked) checkedCount++;
+
+    const ageOpts = AGE_GROUPS.map(ag => `<option value="${ag}" ${row.ageGroup === ag ? 'selected' : ''}>${ag}</option>`).join('');
+    const spOpts = ['Host', 'IDPs', 'Migrants', 'Disability'].map(sp => `<option value="${sp}" ${row.specialGroup === sp ? 'selected' : ''}>${sp}</option>`).join('');
+    const diagOptsSelected = diagOptionsHtml.replace(`value="${row.diagId}"`, `value="${row.diagId}" selected`);
+
+    return `<tr class="${hasWarn ? 'scan-row-warn' : ''}">
+      <td><input type="checkbox" ${row.checked ? 'checked' : ''} onchange="updateScanRowField(${idx}, 'checked', this.checked)"></td>
+      <td><strong>${idx + 1}</strong></td>
+      <td>
+        <select onchange="updateScanRowField(${idx}, 'gender', this.value)">
+          <option value="Female" ${row.gender === 'Female' ? 'selected' : ''}>👩 Female</option>
+          <option value="Male" ${row.gender === 'Male' ? 'selected' : ''}>👨 Male</option>
+        </select>
+      </td>
+      <td>
+        ${row.rawAge ? `<span class="scan-raw-hint" title="${escapeHtmlAttr(row.rawAge)}">📝 ${escapeHtmlAttr(row.rawAge)}</span>` : ''}
+        <select dir="ltr" onchange="updateScanRowField(${idx}, 'ageGroup', this.value)">${ageOpts}</select>
+      </td>
+      <td>
+        <input type="checkbox" ${row.elderly65 ? 'checked' : ''} ${row.ageGroup !== '>= 50 years' ? 'disabled' : ''} onchange="updateScanRowField(${idx}, 'elderly65', this.checked)" title="أكبر من 65 سنة">
+      </td>
+      <td>
+        <select onchange="updateScanRowField(${idx}, 'caseType', this.value)">
+          <option value="New" ${row.caseType === 'New' ? 'selected' : ''}>🆕 New</option>
+          <option value="Follow up" ${row.caseType === 'Follow up' ? 'selected' : ''}>🔄 Follow up</option>
+        </select>
+      </td>
+      <td>
+        ${row.rawNote ? `<span class="scan-raw-hint" title="${escapeHtmlAttr(row.rawNote)}">📝 ${escapeHtmlAttr(row.rawNote)}</span>` : `<span class="scan-raw-hint">(فارغ ← Host)</span>`}
+        <select onchange="updateScanRowField(${idx}, 'specialGroup', this.value)">${spOpts}</select>
+      </td>
+      <td>
+        ${row.rawDiag ? `<span class="scan-raw-hint" title="${escapeHtmlAttr(row.rawDiag)}">📝 ${escapeHtmlAttr(row.rawDiag)}</span>` : ''}
+        <select dir="ltr" onchange="updateScanRowField(${idx}, 'diagId', Number(this.value))">${diagOptsSelected}</select>
+        ${!eligible ? '<div class="scan-warn-tag">⚠️ غير متوافق مع العمر/الجنس في ECHO</div>' : (row.lowConf ? '<div class="scan-warn-tag" style="background:#d97706;">🔎 راجع القراءة</div>' : '')}
+      </td>
+      <td><button class="btn-action btn-pdf" style="padding:3px 7px;" onclick="deleteScanReviewRow(${idx})">🗑️</button></td>
+    </tr>`;
+  }).join('');
+
+  if (countEl) countEl.textContent = scanReviewRows.length;
+  if (warnBadge) {
+    warnBadge.classList.toggle('hidden', warnCount === 0);
+    warnBadge.textContent = `⚠️ صفوف تحتاج مراجعة: ${warnCount}`;
+  }
+  if (commitBtn) {
+    commitBtn.textContent = `✅ اعتماد وإضافة (${checkedCount}) حالة إلى سجل اليوم`;
+  }
+}
+
+function updateScanRowField(idx, field, val) {
+  const row = scanReviewRows[idx];
+  if (!row) return;
+  row[field] = val;
+  if (field === 'ageGroup' && val !== '>= 50 years') row.elderly65 = false;
+  if (field === 'diagId' || field === 'gender' || field === 'ageGroup') row.lowConf = false;
+  renderScanReviewTable();
+}
+
+function toggleAllScanRows(checked) {
+  scanReviewRows.forEach(r => { r.checked = Boolean(checked); });
+  renderScanReviewTable();
+}
+
+function addEmptyScanReviewRow() {
+  scanReviewRows.push({
+    checked: true,
+    gender: 'Female',
+    rawAge: '',
+    ageGroup: '19-49 years',
+    elderly65: false,
+    caseType: 'New',
+    rawNote: '',
+    specialGroup: 'Host',
+    rawDiag: '',
+    diagId: 1,
+    lowConf: false
+  });
+  document.getElementById('scanReviewSection').classList.remove('hidden');
+  renderScanReviewTable();
+}
+
+function deleteScanReviewRow(idx) {
+  scanReviewRows.splice(idx, 1);
+  if (!scanReviewRows.length) {
+    document.getElementById('scanReviewSection').classList.add('hidden');
+  }
+  renderScanReviewTable();
+}
+
+function clearScanReviewRows() {
+  scanReviewRows = [];
+  document.getElementById('scanReviewSection').classList.add('hidden');
+  renderScanReviewTable();
+}
+
+function commitScannedCasesToLog() {
+  const selected = scanReviewRows.filter(r => r.checked);
+  if (!selected.length) return showToast('⚠️ لم يتم تحديد أي حالة للإضافة');
+
+  for (let i = 0; i < selected.length; i++) {
+    const r = selected[i];
+    if (!isDiagnosisCellAllowed(r.diagId, r.ageGroup, r.gender)) {
+      const dObj = DIAGNOSES.find(x => x.id === r.diagId);
+      showToast(`⚠️ عدّل الصف غير المتوافق أولاً: #${r.diagId} (${dObj ? dObj.name : ''}) مع ${r.gender} / ${r.ageGroup}`);
+      return;
+    }
+  }
+
+  const targetDate = (document.getElementById('scanTargetDate') && document.getElementById('scanTargetDate').value)
+    || document.getElementById('workDate').value
+    || new Date().toISOString().split('T')[0];
+
+  const nowTime = new Date().toTimeString().slice(0, 5);
+  const myDev = getOrCreateDeviceId();
+  const myName = getCurrentMemberName();
+  const nowTs = Date.now();
+  const edewsTriggered = [];
+
+  selected.forEach((r, idx) => {
+    const diagObj = DIAGNOSES.find(d => d.id === Number(r.diagId)) || DIAGNOSES[DIAGNOSES.length - 1];
+    const rec = {
+      uid: `${myDev}_scan_${nowTs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      serial: 0,
+      date: targetDate,
+      time: nowTime,
+      deviceId: myDev,
+      enteredBy: myName,
+      updatedAt: nowTs,
+      gender: r.gender === 'Male' ? 'Male' : 'Female',
+      ageGroup: r.ageGroup,
+      caseType: r.caseType === 'Follow up' ? 'Follow up' : 'New',
+      benType: r.caseType === 'Follow up' ? 'Follow up' : 'New',
+      specialGroup: ['Host', 'IDPs', 'Migrants', 'Disability'].includes(r.specialGroup) ? r.specialGroup : 'Host',
+      diagId: diagObj.id,
+      diagName: diagObj.name,
+      elderly65: Boolean(r.elderly65) && r.ageGroup === '>= 50 years',
+      vitA: false,
+      referral: null,
+      restrictedDrugs: []
+    };
+    allCases.push(rec);
+    if (rec.caseType === 'New' && EDEWS_DAILY_IDS.includes(rec.diagId)) {
+      edewsTriggered.push(`#${rec.diagId} ${rec.diagName}`);
+    }
+  });
+
+  recalculateDailySerials();
+  saveAllState();
+
+  if (document.getElementById('workDate').value !== targetDate) {
+    document.getElementById('workDate').value = targetDate;
+    onDateChange();
+  } else {
+    refreshAllViews();
+  }
+  renderQuickPicks();
+
+  clearScanReviewRows();
+  clearScanPreview();
+  const pasteBox = document.getElementById('scanPasteJsonArea');
+  if (pasteBox) pasteBox.value = '';
+  closeModal('scanRegisterModal');
+
+  showToast(`✅ تمت إضافة ${selected.length} حالة من السجل الورقي بنجاح ليوم ${targetDate}`);
+  if (edewsTriggered.length > 0) {
+    alert(`🚨 تنبيه ترصد وبائي فوري (eDEWS Daily Warning):\n\nتضمن السجل المستخرج ${edewsTriggered.length} حالة جديدة ذات تبليغ فوري:\n- ${edewsTriggered.join('\n- ')}\n\nيرجى استكمال إجراءات التبليغ الفوري حسب بروتوكول eDEWS.`);
   }
 }
 
