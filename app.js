@@ -14,7 +14,8 @@ const KEYS = {
   CYCLES: 'ECHO23028_CYCLES_V1',
   GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
   GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1',
-  GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1'
+  GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1',
+  GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1'
 };
 
 let deviceId = '';
@@ -2373,10 +2374,14 @@ function restoreFromText() {
 }
 
 
-// -------------------- استخراج الحالات من صورة السجل الورقي (Gemini Vision + استيراد سريع) --------------------
+// -------------------- استخراج الحالات من صورة السجل الورقي (Gemini Vision فائق السرعة + استيراد سريع) --------------------
+let scanOriginalImageSrc = '';
+let scanRotationDeg = 0;
 let scanImageBase64 = '';
 let scanImageMime = 'image/jpeg';
 let scanReviewRows = [];
+let activeScanAbortController = null;
+let activeScanTimerInterval = null;
 
 function escapeHtmlAttr(str) {
   return String(str ?? '')
@@ -2392,8 +2397,8 @@ function getSavedGeminiApiKey() {
 }
 
 const DEFAULT_GEMINI_MODELS = [
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (سريع ودقيق - موصى به)' },
-  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (خفيف للمستخدمين الجدد)' }
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (الأسرع - موصى به)' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (دقة أعلى للخط الصعب)' }
 ];
 
 const DEPRECATED_GEMINI_MODELS = new Set([
@@ -2409,12 +2414,12 @@ function getSavedGeminiModel() {
   try {
     let saved = (localStorage.getItem(KEYS.GEMINI_MODEL) || '').trim();
     if (!saved || DEPRECATED_GEMINI_MODELS.has(saved)) {
-      saved = 'gemini-3.8-flash';
+      saved = 'gemini-3.5-flash-lite';
       localStorage.setItem(KEYS.GEMINI_MODEL, saved);
     }
     return saved;
   } catch (e) {
-    return 'gemini-3.8-flash';
+    return 'gemini-3.5-flash-lite';
   }
 }
 
@@ -2470,7 +2475,7 @@ async function fetchAvailableGeminiModels(showFeedback) {
         const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!methods.includes('generateContent')) return false;
         if (!/^gemini/i.test(name)) return false;
-        if (/(embedding|aqa|imagen|veo|tts|audio|robotics|computer-use)/i.test(name)) return false;
+        if (/(embedding|aqa|imagen|veo|tts|audio|robotics|computer-use|image|nano-banana|transcribe|omni|customtools)/i.test(name)) return false;
         if (DEPRECATED_GEMINI_MODELS.has(name)) return false;
         return true;
       })
@@ -2482,9 +2487,9 @@ async function fetchAvailableGeminiModels(showFeedback) {
     usable.sort((a, b) => {
       const score = id => {
         let s = 0;
-        if (/flash/i.test(id)) s += 50;
-        if (/lite/i.test(id)) s -= 5;
-        if (/pro/i.test(id)) s += 30;
+        if (/flash/i.test(id)) s += 55;
+        if (/lite/i.test(id)) s += 10;
+        if (/pro/i.test(id)) s += 25;
         const ver = id.match(/gemini-(\d+(?:\.\d+)?)/i);
         if (ver) s += parseFloat(ver[1]) * 10;
         if (/(preview|exp)/i.test(id)) s -= 3;
@@ -2552,25 +2557,35 @@ function toggleGeminiKeyVisibility() {
   inp.type = inp.type === 'password' ? 'text' : 'password';
 }
 
-function saveGeminiApiSettings() {
+function saveGeminiApiSettings(silent) {
   const key = (document.getElementById('geminiApiKeyInput').value || '').trim();
-  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.8-flash').trim();
+  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.5-flash-lite').trim();
   try {
     if (key) localStorage.setItem(KEYS.GEMINI_KEY, key);
     else localStorage.removeItem(KEYS.GEMINI_KEY);
     localStorage.setItem(KEYS.GEMINI_MODEL, model);
   } catch (e) {}
   updateScanApiStatusUI();
-  showToast(key ? '✅ تم حفظ مفتاح Gemini API وإعدادات النموذج في جهازك' : '🗑️ تم مسح مفتاح Gemini API');
+  if (!silent) {
+    showToast(key ? '✅ تم حفظ مفتاح Gemini API وإعدادات النموذج في جهازك' : '🗑️ تم مسح مفتاح Gemini API');
+  }
+}
+
+function getScanCompressionProfile() {
+  const modeEl = document.getElementById('scanSpeedMode');
+  const isAccurate = modeEl && modeEl.value === 'accurate';
+  return isAccurate
+    ? { maxSide: 1750, quality: 0.82, label: 'دقة عالية' }
+    : { maxSide: 1280, quality: 0.72, label: 'سريع ومضغوط' };
 }
 
 function renderCanvasToScanPreview(imgObj, rotationDeg) {
-  const maxSide = 2048;
+  const profile = getScanCompressionProfile();
   const rot = ((rotationDeg % 360) + 360) % 360;
   const swap = (rot === 90 || rot === 270);
   let w = imgObj.naturalWidth || imgObj.width;
   let h = imgObj.naturalHeight || imgObj.height;
-  const scale = Math.min(1, maxSide / Math.max(w, h));
+  const scale = Math.min(1, profile.maxSide / Math.max(w, h));
   w = Math.max(1, Math.round(w * scale));
   h = Math.max(1, Math.round(h * scale));
 
@@ -2584,13 +2599,29 @@ function renderCanvasToScanPreview(imgObj, rotationDeg) {
   ctx.rotate((rot * Math.PI) / 180);
   ctx.drawImage(imgObj, -w / 2, -h / 2, w, h);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+  const dataUrl = canvas.toDataURL('image/jpeg', profile.quality);
   scanImageBase64 = dataUrl.split(',')[1] || '';
   scanImageMime = 'image/jpeg';
 
   const previewImg = document.getElementById('scanPreviewImg');
   if (previewImg) previewImg.src = dataUrl;
+  const sizeKB = Math.max(1, Math.round((scanImageBase64.length * 3) / 4 / 1024));
+  const sizeEl = document.getElementById('scanImageSizeInfo');
+  if (sizeEl) {
+    sizeEl.textContent = `📦 حجم الصورة الجاهزة للإرسال: ${sizeKB} KB (${canvas.width}×${canvas.height} — ${profile.label})`;
+  }
   document.getElementById('scanImagePreviewWrap').classList.remove('hidden');
+}
+
+function rerenderOriginalScanImage() {
+  if (!scanOriginalImageSrc) return;
+  const img = new Image();
+  img.onload = () => renderCanvasToScanPreview(img, scanRotationDeg);
+  img.src = scanOriginalImageSrc;
+}
+
+function onScanSpeedModeChange() {
+  if (scanOriginalImageSrc) rerenderOriginalScanImage();
 }
 
 function handleRegisterImageSelected(e) {
@@ -2601,63 +2632,82 @@ function handleRegisterImageSelected(e) {
   const NativeReader = (window.FileReader && window.FileReader.REAL_READER) ? window.FileReader.REAL_READER : window.FileReader;
   const reader = new NativeReader();
   reader.onload = ev => {
+    scanOriginalImageSrc = ev.target.result;
+    scanRotationDeg = 0;
     const img = new Image();
     img.onload = () => {
       renderCanvasToScanPreview(img, 0);
-      showToast('✅ تم تجهيز صورة السجل — اضغط «استخراج جميع الحالات الآن»');
+      showToast('✅ تم ضغط وتجهيز صورة السجل للرفع السريع');
     };
     img.onerror = () => showToast('⚠️ تعذر فتح الصورة المختارة');
-    img.src = ev.target.result;
+    img.src = scanOriginalImageSrc;
   };
   reader.onerror = () => showToast('⚠️ تعذر قراءة ملف الصورة');
   reader.readAsDataURL(file);
 }
 
 function rotateScanPreview(deltaDeg) {
-  if (!scanImageBase64) return;
-  const img = new Image();
-  img.onload = () => renderCanvasToScanPreview(img, deltaDeg);
-  img.src = `data:${scanImageMime};base64,${scanImageBase64}`;
+  if (!scanOriginalImageSrc && !scanImageBase64) return;
+  scanRotationDeg = ((scanRotationDeg + deltaDeg) % 360 + 360) % 360;
+  if (scanOriginalImageSrc) {
+    rerenderOriginalScanImage();
+  } else {
+    const img = new Image();
+    img.onload = () => renderCanvasToScanPreview(img, deltaDeg);
+    img.src = `data:${scanImageMime};base64,${scanImageBase64}`;
+  }
 }
 
 function clearScanPreview() {
+  scanOriginalImageSrc = '';
+  scanRotationDeg = 0;
   scanImageBase64 = '';
   const img = document.getElementById('scanPreviewImg');
   if (img) img.src = '';
+  const sizeEl = document.getElementById('scanImageSizeInfo');
+  if (sizeEl) sizeEl.textContent = '';
   document.getElementById('scanImagePreviewWrap').classList.add('hidden');
 }
 
-function buildRegisterExtractionPrompt() {
-  const diagRefList = DIAGNOSES.map(d => `${d.id}: ${d.name}`).join('\n');
+function buildRegisterExtractionPrompt(compactMode) {
+  const diagRefList = DIAGNOSES.map(d => `${d.id}:${d.name}`).join('; ');
+  if (compactMode) {
+    // أمر مختصر عالي السرعة: يقلّل عدد التوكنات الناتجة بنحو 65% بينما يتولى التطبيق تحويل العمر والملاحظات محلياً
+    return [
+      'Extract every filled patient row from this handwritten Arabic/English clinic register image (may be rotated; read RTL rows top-to-bottom). Skip blank rows.',
+      'IGNORE columns: م (SN), تاريخ الزيارة (date), إسم المريض (name), العنوان (address), الإحالة إن قررت (referral), فرز التغذية (nutrition).',
+      'EXTRACT ONLY these compact JSON keys per row:',
+      '- g: "M" (ذكر) or "F" (أنثى) from الجنس column.',
+      '- a: exact age text from العمر column (e.g. "4m","3y","25","70").',
+      '- t: "N" (جديدة) or "F" (سابقة) from نوع الحالة column.',
+      '- d: closest ECHO diagnosis ID integer (1-55) from التشخيص column. Rules: 14=0-6m only; 48,49=Female >=5y only; 54=<5y or Female 5-49y.',
+      '- rd: brief handwritten diagnosis text (1-3 words).',
+      '- n: text from ملاحظات column ONLY if non-empty (omit or "" if blank).',
+      '- c: 0 ONLY if handwriting is unclear (omit if clear).',
+      'ECHO IDs: ' + diagRefList,
+      'Return ONLY a compact JSON array, no markdown or extra text. Example: [{"g":"F","a":"3y","t":"N","d":1,"rd":"URTI"}]'
+    ].join('\n');
+  }
+
   return [
     'أنت مساعد طبي متخصص في تفريغ السجل الورقي اليومي للعيادات الخارجية إلى نظام ترصد الأمراض ECHO 23028.',
-    'الصورة المرفقة لجدول سجل طبي ورقي مكتوب بخط اليد (قد يكون الجدول مصوّراً أفقياً أو عمودياً — اقرأه بالاتجاه الصحيح من اليمين إلى اليسار).',
-    '',
-    'أعمدة السجل وقواعد الاستخراج الصارمة:',
-    '1. استخرج كل صف ممتلئ ببيانات مريض (وتجاهل الصفوف الفارغة تماماً).',
-    '2. تجاهل تماماً الأعمدة التالية ولا تُدرجها في النتيجة: (م)، (تاريخ الزيارة)، (إسم المريض)، (العنوان / محل الإقامة)، (الإحالة إن قررت)، (فرز التغذية).',
-    '3. الخانات المطلوبة فقط لكل صف:',
-    '   - gender: من عمود «الجنس» المقسّم إلى (ذكر / أنثى). إذا كانت العلامة في عمود ذكر اكتب "Male"، وإذا في أنثى اكتب "Female".',
-    '   - rawAge: نص العمر كما هو مكتوب في عمود «العمر» (مثال: "4 شهور" أو "25" أو "70 سنة").',
-    '   - ageGroup: حوّل العمر بدقة إلى إحدى الفئات الست الرسمية فقط: "0-6 months", "7-59 months", "5-14 years", "15-18 years", "19-49 years", ">= 50 years".',
-    '   - elderly65: ضع true فقط إذا كان العمر أكبر من 65 سنة، وإلا false.',
-    '   - caseType: من عمود «نوع الحالة» المقسّم إلى (جديدة / سابقة). جديدة = "New"، سابقة = "Follow up".',
-    '   - rawDiag: نص التشخيص كما هو مكتوب بخط اليد في عمود «التشخيص» (عربي أو إنجليزي أو اختصار طبي).',
-    '   - diagId: أقرب رقم تشخيص صحيح (1 إلى 55) من القائمة الرسمية أدناه مع احترام قيود العمر والجنس (#14 فقط لعمر 0-6 months، #48 و#49 فقط للإناث >= 5 سنوات، #54 فقط للأطفال <5 سنوات أو الإناث 5-49 سنة).',
-    '   - rawNote: النص المكتوب في عمود «ملاحظات» (اتركه "" إذا كان فارغاً).',
-    '   - specialGroup: استخرج الفئة الخاصة من عمود «ملاحظات» فقط: إذا كانت خانة الملاحظات فارغة ضع "Host" تلقائياً؛ وإذا وُجدت كلمة تدل على نازح ضع "IDPs"؛ أو مهاجر/لاجئ ضع "Migrants"؛ أو إعاقة/معاق ضع "Disability"؛ وإلا "Host".',
-    '   - confidence: "high" إذا كانت القراءة واضحة، أو "low" إذا كان الخط غير واضح ويحتاج مراجعة الطبيب.',
-    '',
-    'قائمة التشخيصات الرسمية (1 إلى 55):',
-    diagRefList,
-    '',
-    'أعد النتيجة بصيغة JSON Array صالحة فقط بدون أي شرح أو نص إضافي قبلها أو بعدها، وفق هذا الشكل بالضبط:',
-    '[{"gender":"Female","rawAge":"3 سنوات","ageGroup":"7-59 months","elderly65":false,"caseType":"New","rawDiag":"URTI","diagId":1,"rawNote":"","specialGroup":"Host","confidence":"high"}]'
+    'الصورة المرفقة لجدول سجل طبي ورقي مكتوب بخط اليد (اقرأه بالاتجاه الصحيح من اليمين إلى اليسار وتجاهل الصفوف الفارغة).',
+    'تجاهل تماماً الأعمدة: (م)، (تاريخ الزيارة)، (إسم المريض)، (العنوان)، (الإحالة إن قررت)، (فرز التغذية).',
+    'استخرج لكل صف ممتلئ مفاتيح JSON المختصرة التالية فقط:',
+    '- g: "M" للذكر أو "F" للأنثى (من عمود الجنس).',
+    '- a: العمر كما هو مكتوب (مثال: "4 شهور" أو "25" أو "70").',
+    '- t: "N" لحالة جديدة أو "F" لحالة سابقة (من عمود نوع الحالة).',
+    '- d: رقم التشخيص الرسمي (1 إلى 55) من القائمة أدناه (قيود: 14 لعمر 0-6 أشهر فقط، 48 و49 للإناث >=5 سنوات فقط، 54 للأطفال <5 سنوات أو إناث 5-49 سنة).',
+    '- rd: نص التشخيص المختصر المكتوب بيد الطبيب.',
+    '- n: نص عمود ملاحظات إن وُجد (اتركه "" إذا كان فارغاً وسيُحسب Host تلقائياً).',
+    '- c: ضع 0 فقط إذا كان الخط غير واضح.',
+    'التشخيصات (1-55): ' + diagRefList,
+    'أعد مصفوفة JSON صالحة فقط بدون أي نص إضافي، مثال: [{"g":"F","a":"3 سنوات","t":"N","d":1,"rd":"URTI","n":""}]'
   ].join('\n');
 }
 
 function copyRegisterPromptToClipboard() {
-  const promptText = buildRegisterExtractionPrompt();
+  const promptText = buildRegisterExtractionPrompt(false);
   const fallbackCopy = () => {
     const ta = document.createElement('textarea');
     ta.value = promptText;
@@ -2703,10 +2753,10 @@ function parseRawAgeToEchoGroup(rawAge, aiAgeGroup, aiElderly65) {
     const numM = s.match(/(\d+(?:\.\d+)?)/);
     if (numM) {
       const val = parseFloat(numM[1]);
-      if (/(يوم|ايام|أيام|\bd\b|\bday|\bdays|اسبوع|أسبوع|اسابيع|أسابيع|\bw\b|\bwk|\bweek)/.test(s)) {
+      if (/(يوم|ايام|أيام|\bd\b|\bday|\bdays|اسبوع|أسبوع|اسابيع|أسابيع|\bw\b|\bwk|\bweek|\d+d\b|\d+w\b)/.test(s)) {
         return { ageGroup: '0-6 months', elderly65: false };
       }
-      if (/(شهر|شهور|اشهر|أشهر|\bش\b|\bm\b|\bmo\b|\bmos\b|\bmonth|\bmonths)/.test(s) && !/(سنة|سنه|سنوات|عام|\by\b|\byr|\byear)/.test(s)) {
+      if (/(شهر|شهور|اشهر|أشهر|\bش\b|\bm\b|\bmo\b|\bmos\b|\bmonth|\bmonths|\d+m\b|\d+mo\b)/.test(s) && !/(سنة|سنه|سنوات|عام|\by\b|\byr|\byear|\d+y\b)/.test(s)) {
         if (val <= 6) return { ageGroup: '0-6 months', elderly65: false };
         if (val <= 59) return { ageGroup: '7-59 months', elderly65: false };
         const yrs = val / 12;
@@ -2820,26 +2870,26 @@ function resolveDiagnosisIdFromText(aiDiagId, rawDiag) {
 function normalizeScannedRow(raw) {
   if (!raw || typeof raw !== 'object') return null;
 
-  const rawGen = String(raw.gender ?? raw['الجنس'] ?? '').toLowerCase().trim();
+  const rawGen = String(raw.g ?? raw.gender ?? raw['الجنس'] ?? '').toLowerCase().trim();
   let gender = 'Female';
   let genUnclear = false;
   if (/^(m|male|ذكر|ذ)/.test(rawGen)) gender = 'Male';
   else if (/^(f|female|انثى|أنثى|أ|ا)/.test(rawGen)) gender = 'Female';
   else genUnclear = true;
 
-  const rawAge = String(raw.rawAge ?? raw.age ?? raw['العمر'] ?? '').trim();
+  const rawAge = String(raw.a ?? raw.rawAge ?? raw.age ?? raw['العمر'] ?? '').trim();
   const ageRes = parseRawAgeToEchoGroup(rawAge, raw.ageGroup, raw.elderly65);
 
-  const rawType = String(raw.caseType ?? raw.type ?? raw['نوع الحالة'] ?? 'New').toLowerCase().trim();
-  const caseType = /(follow|fu|old|repeat|سابق|متابع|متكرر)/.test(rawType) ? 'Follow up' : 'New';
+  const rawType = String(raw.t ?? raw.caseType ?? raw.type ?? raw['نوع الحالة'] ?? 'N').toLowerCase().trim();
+  const caseType = (rawType === 'f' || /(follow|fu|old|repeat|سابق|متابع|متكرر)/.test(rawType)) ? 'Follow up' : 'New';
 
-  const rawNote = String(raw.rawNote ?? raw.note ?? raw.notes ?? raw['ملاحظات'] ?? '').trim();
+  const rawNote = String(raw.n ?? raw.rawNote ?? raw.note ?? raw.notes ?? raw['ملاحظات'] ?? '').trim();
   const specialGroup = parseSpecialGroupFromNote(rawNote, raw.specialGroup);
 
-  const rawDiag = String(raw.rawDiag ?? raw.diagnosis ?? raw.diagName ?? raw['التشخيص'] ?? '').trim();
-  const diagRes = resolveDiagnosisIdFromText(raw.diagId, rawDiag);
+  const rawDiag = String(raw.rd ?? raw.rawDiag ?? raw.diagnosis ?? raw.diagName ?? raw['التشخيص'] ?? '').trim();
+  const diagRes = resolveDiagnosisIdFromText(raw.d ?? raw.diagId, rawDiag);
 
-  const lowConf = String(raw.confidence || '').toLowerCase() === 'low' || genUnclear || !diagRes.matched;
+  const lowConf = raw.c === 0 || raw.c === false || String(raw.confidence || '').toLowerCase() === 'low' || genUnclear || !diagRes.matched;
 
   return {
     checked: true,
@@ -2887,7 +2937,7 @@ function extractJsonArrayFromAiText(text) {
   throw new Error('صيغة JSON لا تحتوي على قائمة حالات');
 }
 
-function loadExtractedRowsIntoReview(rawArray) {
+function loadExtractedRowsIntoReview(rawArray, elapsedSec, modelUsed) {
   const normalized = (rawArray || []).map(normalizeScannedRow).filter(Boolean);
   if (!normalized.length) {
     showToast('⚠️ لم يتم العثور على أي حالات مكتوبة في السجل');
@@ -2898,26 +2948,240 @@ function loadExtractedRowsIntoReview(rawArray) {
   const sec = document.getElementById('scanReviewSection');
   sec.classList.remove('hidden');
   setTimeout(() => { try { sec.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {} }, 80);
-  showToast(`✅ تم استخراج ${normalized.length} حالة — راجعها واضغط «اعتماد وإضافة»`);
+  const timingInfo = elapsedSec ? ` خلال ${elapsedSec} ث` : '';
+  const modelInfo = modelUsed ? ` (${modelUsed})` : '';
+  showToast(`✅ تم استخراج ${normalized.length} حالة${timingInfo}${modelInfo}`);
 }
 
-async function callGeminiGenerateContent(apiKey, modelName, requestBody) {
-  const cleanModel = String(modelName || '').replace(/^models\//, '').trim();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const apiMsg = (data && data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
-    const err = new Error(apiMsg);
-    err.status = res.status;
-    err.model = cleanModel;
-    throw err;
+function cancelGeminiRegisterScan() {
+  if (activeScanAbortController) {
+    try { activeScanAbortController.abort(); } catch (e) {}
   }
-  return { data, model: cleanModel };
+}
+
+function getSavedScanTimingStats(modeKey) {
+  const defaults = modeKey === 'accurate'
+    ? { avgMs: 22000, avgRows: 18 }
+    : { avgMs: 11000, avgRows: 18 };
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEYS.GEMINI_SCAN_STATS) || '{}');
+    const st = raw && raw[modeKey];
+    if (st && st.avgMs >= 3000 && st.avgMs <= 58000) {
+      return {
+        avgMs: Number(st.avgMs) || defaults.avgMs,
+        avgRows: Math.max(5, Number(st.avgRows) || defaults.avgRows)
+      };
+    }
+  } catch (e) {}
+  return defaults;
+}
+
+function recordScanTimingStats(modeKey, actualMs, rowCount) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEYS.GEMINI_SCAN_STATS) || '{}');
+    const prev = getSavedScanTimingStats(modeKey);
+    const clampedMs = Math.min(55000, Math.max(3000, actualMs));
+    const nextAvgMs = Math.round(prev.avgMs * 0.6 + clampedMs * 0.4);
+    const nextAvgRows = rowCount > 0 ? Math.round(prev.avgRows * 0.65 + rowCount * 0.35) : prev.avgRows;
+    raw[modeKey] = { avgMs: nextAvgMs, avgRows: Math.max(5, nextAvgRows) };
+    localStorage.setItem(KEYS.GEMINI_SCAN_STATS, JSON.stringify(raw));
+  } catch (e) {}
+}
+
+function countCompletedJsonObjects(text) {
+  let inStr = false;
+  let esc = false;
+  let depth = 0;
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0) count++;
+      }
+    }
+  }
+  return count;
+}
+
+function formatArabicEtaSeconds(sec) {
+  const s = Math.max(1, Math.round(sec));
+  if (s === 1) return 'ثانية واحدة';
+  if (s === 2) return 'ثانيتان';
+  if (s <= 10) return `${s} ثوانٍ`;
+  return `${s} ثانية`;
+}
+
+function updateScanProgressUI(pct, stageText, etaText, elapsedSec, liveRows) {
+  const box = document.getElementById('scanProgressBox');
+  const stageEl = document.getElementById('scanStageLabel');
+  const pctEl = document.getElementById('scanPctBadge');
+  const fillEl = document.getElementById('scanProgressFill');
+  const etaEl = document.getElementById('scanEtaText');
+  const elapEl = document.getElementById('scanElapsedText');
+  const rowsEl = document.getElementById('scanLiveRowsBadge');
+
+  if (box) box.classList.remove('hidden');
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  if (stageEl && stageText !== undefined) stageEl.textContent = stageText;
+  if (pctEl) pctEl.textContent = `${clamped}%`;
+  if (fillEl) fillEl.style.width = `${clamped}%`;
+  if (etaEl && etaText !== undefined) etaEl.textContent = etaText;
+  if (elapEl && elapsedSec !== undefined) elapEl.textContent = `⏱️ المنقضي: ${elapsedSec} ث`;
+  if (rowsEl) {
+    if (liveRows > 0) {
+      rowsEl.classList.remove('hidden');
+      rowsEl.textContent = `📋 تم استخراج: ${liveRows} حالة`;
+    } else {
+      rowsEl.classList.add('hidden');
+    }
+  }
+}
+
+function extractTextPartsFromGeminiChunk(chunkObj) {
+  let outText = '';
+  let hasThought = false;
+  const parts = (chunkObj && chunkObj.candidates && chunkObj.candidates[0] &&
+    chunkObj.candidates[0].content && chunkObj.candidates[0].content.parts) || [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p || !p.text) continue;
+    if (p.thought === true) {
+      hasThought = true;
+    } else {
+      outText += p.text;
+    }
+  }
+  return { outText, hasThought };
+}
+
+async function callGeminiStreamOrFallback(apiKey, modelName, baseBody, thinkingBudget, signal, onStreamEvent) {
+  const cleanModel = String(modelName || '').replace(/^models\//, '').trim();
+  const canStream = typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
+
+  const makeReqBody = (thinkingCfg) => {
+    const reqBody = {
+      contents: baseBody.contents,
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      }
+    };
+    if (thinkingCfg) {
+      reqBody.generationConfig.thinkingConfig = thinkingCfg;
+    }
+    return reqBody;
+  };
+
+  const runOnce = async (thinkingCfg, useStream) => {
+    const methodPath = useStream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:${methodPath}key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(makeReqBody(thinkingCfg)),
+      signal
+    });
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      const apiMsg = (errData && errData.error && errData.error.message) ? errData.error.message : `HTTP ${res.status}`;
+      const err = new Error(apiMsg);
+      err.status = res.status;
+      err.model = cleanModel;
+      throw err;
+    }
+
+    if (useStream && res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let fullText = '';
+
+      const processLine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, '').trim();
+        if (!line.startsWith('data:')) return;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        try {
+          const obj = JSON.parse(jsonStr);
+          const { outText, hasThought } = extractTextPartsFromGeminiChunk(obj);
+          if (hasThought && !fullText && onStreamEvent) {
+            onStreamEvent({ phase: 'thinking', rows: 0 });
+          }
+          if (outText) {
+            fullText += outText;
+            if (onStreamEvent) {
+              onStreamEvent({ phase: 'streaming', rows: countCompletedJsonObjects(fullText), chars: fullText.length });
+            }
+          }
+        } catch (e) {}
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (let i = 0; i < lines.length; i++) processLine(lines[i]);
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        buffer.split('\n').forEach(processLine);
+      }
+      return { aiText: fullText, model: cleanModel };
+    }
+
+    const data = await res.json().catch(() => ({}));
+    const { outText } = extractTextPartsFromGeminiChunk(data);
+    return { aiText: outText, model: cleanModel };
+  };
+
+  const executeWithThinkingFallback = async (useStream) => {
+    try {
+      return await runOnce({ thinkingBudget }, useStream);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      const msg = String((err && err.message) || '');
+      if (err && err.status === 400 && /thinking/i.test(msg)) {
+        try {
+          return await runOnce(thinkingBudget === 0 ? { thinkingLevel: 'minimal' } : { thinkingLevel: 'low' }, useStream);
+        } catch (err2) {
+          if (err2 && err2.name === 'AbortError') throw err2;
+          if (err2 && err2.status === 400 && /thinking/i.test(String(err2.message || ''))) {
+            return await runOnce(null, useStream);
+          }
+          throw err2;
+        }
+      }
+      throw err;
+    }
+  };
+
+  if (canStream) {
+    try {
+      return await executeWithThinkingFallback(true);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      const status = err && err.status;
+      if (status === 400 || status === 401 || status === 403 || status === 404 || status === 429) {
+        throw err;
+      }
+      return await executeWithThinkingFallback(false);
+    }
+  }
+  return await executeWithThinkingFallback(false);
 }
 
 async function runGeminiRegisterScan() {
@@ -2931,30 +3195,118 @@ async function runGeminiRegisterScan() {
     showToast('⚠️ اختر أو صوّر صفحة السجل الورقي أولاً');
     return;
   }
-  saveGeminiApiSettings();
+  saveGeminiApiSettings(true);
+
+  const isAccurate = document.getElementById('scanSpeedMode') && document.getElementById('scanSpeedMode').value === 'accurate';
+  const modeKey = isAccurate ? 'accurate' : 'fast';
+  const thinkingBudget = isAccurate ? 1024 : 0;
+  const imgKB = Math.max(20, Math.round((scanImageBase64.length * 3) / 4 / 1024));
+  const stats = getSavedScanTimingStats(modeKey);
+  const estTotalMs = Math.max(6000, stats.avgMs + Math.round(imgKB * 8));
+  const expectedRows = stats.avgRows || 18;
 
   const btn = document.getElementById('btnRunAiScan');
-  const prog = document.getElementById('scanProgressText');
-  btn.disabled = true;
-  btn.textContent = '⏳ جاري تحليل صورة السجل بالذكاء الاصطناعي...';
-  prog.classList.remove('hidden');
+  const cancelBtn = document.getElementById('btnCancelAiScan');
+  const errBox = document.getElementById('scanProgressText');
+  const progBox = document.getElementById('scanProgressBox');
 
-  const requestBody = {
+  btn.disabled = true;
+  btn.textContent = '⏳ جاري التحليل...';
+  if (cancelBtn) cancelBtn.classList.remove('hidden');
+  if (errBox) errBox.classList.add('hidden');
+  if (progBox) progBox.classList.remove('hidden');
+
+  const startedAt = Date.now();
+  let currentModelLabel = selectedModel;
+  let phase = 'uploading';
+  let firstStreamAt = 0;
+  let liveRows = 0;
+  let maxPctReached = 3;
+
+  const tickProgress = () => {
+    const now = Date.now();
+    const elapsedMs = now - startedAt;
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    let targetPct = maxPctReached;
+    let stageText = '';
+    let etaText = '';
+
+    if (phase === 'switching') {
+      targetPct = Math.max(maxPctReached, 15);
+      stageText = '🔄 جاري التبديل تلقائياً إلى نموذج متاح لمفتاحك...';
+      etaText = '⏳ جاري إعادة الاتصال...';
+    } else if (phase === 'finalizing') {
+      targetPct = 100;
+      stageText = `✅ اكتمل الاستخراج عبر ${currentModelLabel}!`;
+      etaText = '✅ المتبقي: 0 ث';
+    } else if (phase === 'streaming') {
+      const streamElapsed = Math.max(400, now - firstStreamAt);
+      const rowRatio = liveRows > 0 ? Math.min(1, liveRows / Math.max(expectedRows, liveRows + 2)) : 0.08;
+      targetPct = 42 + rowRatio * 52;
+
+      let remSec = 0;
+      if (liveRows >= 2) {
+        const msPerRow = streamElapsed / liveRows;
+        const estRemRows = Math.max(1, expectedRows - liveRows);
+        const byRowsSec = (estRemRows * msPerRow) / 1000;
+        const byClockSec = Math.max(1, (estTotalMs - elapsedMs) / 1000);
+        remSec = Math.round(byRowsSec * 0.65 + byClockSec * 0.35);
+      } else {
+        remSec = Math.max(2, Math.ceil((estTotalMs - elapsedMs) / 1000));
+      }
+
+      stageText = `✨ 2/3 جاري استخراج الصفوف عبر ${currentModelLabel}...`;
+      etaText = remSec <= 2 || liveRows >= expectedRows
+        ? '⏳ قارب على الانتهاء (بضع ثوانٍ)...'
+        : `⏳ المتبقي تقريباً: ${formatArabicEtaSeconds(remSec)}`;
+    } else if (phase === 'thinking') {
+      const waitFrac = 1 - Math.exp(-elapsedMs / (estTotalMs * 0.55));
+      targetPct = 18 + waitFrac * 26;
+      const remSec = Math.ceil((estTotalMs - elapsedMs) / 1000);
+      stageText = `🧠 1/3 جاري قراءة خط اليد وتحليل الجدول (${currentModelLabel})...`;
+      etaText = remSec > 2
+        ? `⏳ المتبقي تقريباً: ${formatArabicEtaSeconds(remSec)}`
+        : '⏳ جاري تجهيز الصفوف للاستخراج...';
+    } else {
+      const uploadStageMs = Math.max(1200, Math.min(4000, imgKB * 12));
+      const waitFrac = 1 - Math.exp(-elapsedMs / (estTotalMs * 0.55));
+      targetPct = 5 + waitFrac * 36;
+      const remSec = Math.ceil((estTotalMs - elapsedMs) / 1000);
+      stageText = elapsedMs < uploadStageMs
+        ? `📤 1/3 جاري رفع صورة السجل (${imgKB} KB)...`
+        : `🔍 1/3 جاري تحليل الجدول وقراءة الحالات (${currentModelLabel})...`;
+      etaText = remSec > 2
+        ? `⏳ المتبقي تقريباً: ${formatArabicEtaSeconds(remSec)}`
+        : '⏳ بانتظار استجابة الخادم (بضع ثوانٍ)...';
+    }
+
+    maxPctReached = Math.max(maxPctReached, Math.min(phase === 'finalizing' ? 100 : 96, targetPct));
+    updateScanProgressUI(maxPctReached, stageText, etaText, elapsedSec, liveRows);
+  };
+
+  tickProgress();
+  clearInterval(activeScanTimerInterval);
+  activeScanTimerInterval = setInterval(tickProgress, 400);
+
+  activeScanAbortController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  let timedOut = false;
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    if (activeScanAbortController) activeScanAbortController.abort();
+  }, 60000);
+
+  const baseBody = {
     contents: [{
       parts: [
-        { text: buildRegisterExtractionPrompt() },
+        { text: buildRegisterExtractionPrompt(true) },
         { inlineData: { mimeType: scanImageMime, data: scanImageBase64 } }
       ]
-    }],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: 'application/json'
-    }
+    }]
   };
 
   try {
     const tried = new Set();
-    const queue = [selectedModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+    const queue = [selectedModel, 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
     let fetchedLiveList = false;
     let successResult = null;
     let lastError = null;
@@ -2964,11 +3316,35 @@ async function runGeminiRegisterScan() {
       if (!candidate || tried.has(candidate)) continue;
       tried.add(candidate);
 
-      prog.textContent = `⏳ جاري قراءة الصفوف ومطابقة التشخيصات الـ 55 عبر ${candidate}...`;
+      currentModelLabel = candidate;
+      phase = 'uploading';
+      firstStreamAt = 0;
+      liveRows = 0;
+      tickProgress();
+
       try {
-        successResult = await callGeminiGenerateContent(apiKey, candidate, requestBody);
+        successResult = await callGeminiStreamOrFallback(
+          apiKey,
+          candidate,
+          baseBody,
+          thinkingBudget,
+          activeScanAbortController ? activeScanAbortController.signal : undefined,
+          (ev) => {
+            if (ev.phase === 'thinking' && phase !== 'streaming') {
+              phase = 'thinking';
+            } else if (ev.phase === 'streaming') {
+              if (!firstStreamAt) firstStreamAt = Date.now();
+              phase = 'streaming';
+              if (ev.rows > liveRows) liveRows = ev.rows;
+            }
+            tickProgress();
+          }
+        );
         break;
       } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error(timedOut ? 'انتهت مهلة الاتصال (60 ثانية) — جرّب «وضع السرعة الفائقة» أو تحقق من سرعة الإنترنت' : 'تم إلغاء عملية الاستخراج');
+        }
         lastError = err;
         const msg = String(err.message || '');
         const isModelIssue = err.status === 404 ||
@@ -2978,16 +3354,16 @@ async function runGeminiRegisterScan() {
           throw err;
         }
 
-        // استخراج اسم النموذج البديل تلقائياً من رسالة Google إن وُجد
+        phase = 'switching';
+        tickProgress();
+
         const recMatch = msg.match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
         if (recMatch && recMatch[1] && !tried.has(recMatch[1])) {
           queue.unshift(recMatch[1]);
         }
 
-        // إذا فشلت النماذج الأولية، اجلب القائمة الحية المتاحة لمفتاح المستخدم تلقائياً
         if (queue.length === 0 && !fetchedLiveList) {
           fetchedLiveList = true;
-          prog.textContent = '🔄 النموذج غير متاح — جاري البحث تلقائياً عن أحدث نموذج فعّال لمفتاحك...';
           const liveModels = await fetchAvailableGeminiModels(false);
           liveModels.slice(0, 4).forEach(m => { if (!tried.has(m)) queue.push(m); });
         }
@@ -2998,7 +3374,6 @@ async function runGeminiRegisterScan() {
       throw lastError || new Error('تعذر إيجاد نموذج Gemini متاح لهذا المفتاح');
     }
 
-    // حفظ النموذج الناجح تلقائياً للمرات القادمة
     if (successResult.model && successResult.model !== selectedModel) {
       try { localStorage.setItem(KEYS.GEMINI_MODEL, successResult.model); } catch (e) {}
       let cached = [];
@@ -3006,21 +3381,34 @@ async function runGeminiRegisterScan() {
       populateGeminiModelSelect(cached, successResult.model);
     }
 
-    const data = successResult.data;
-    const aiText = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts)
-      ? data.candidates[0].content.parts.map(p => p.text || '').join('\n')
-      : '';
+    const aiText = String(successResult.aiText || '');
     if (!aiText.trim()) throw new Error('لم يُرجع النموذج أي نص — تأكد من وضوح الصورة وحاول مجدداً');
 
     const rows = extractJsonArrayFromAiText(aiText);
-    prog.classList.add('hidden');
-    loadExtractedRowsIntoReview(rows);
+    const totalMs = Date.now() - startedAt;
+    const elapsedSec = Math.max(1, Math.round(totalMs / 1000));
+    recordScanTimingStats(modeKey, totalMs, rows.length);
+
+    phase = 'finalizing';
+    liveRows = rows.length;
+    updateScanProgressUI(100, `✅ 3/3 اكتمل التحليل! تم استخراج ${rows.length} حالة (${successResult.model})`, '✅ المتبقي: 0 ث', elapsedSec, rows.length);
+
+    loadExtractedRowsIntoReview(rows, elapsedSec, successResult.model);
   } catch (err) {
-    prog.textContent = '⚠️ خطأ في الاستخراج: ' + (err.message || err);
-    showToast('⚠️ تعذر استخراج الحالات: ' + (err.message || err));
+    if (progBox) progBox.classList.add('hidden');
+    if (errBox) {
+      errBox.classList.remove('hidden');
+      errBox.textContent = '⚠️ ' + (err.message || err);
+    }
+    showToast('⚠️ ' + (err.message || err));
   } finally {
+    clearTimeout(timeoutHandle);
+    clearInterval(activeScanTimerInterval);
+    activeScanTimerInterval = null;
+    activeScanAbortController = null;
     btn.disabled = false;
     btn.textContent = '✨ استخراج جميع الحالات من الصورة الآن';
+    if (cancelBtn) cancelBtn.classList.add('hidden');
   }
 }
 
