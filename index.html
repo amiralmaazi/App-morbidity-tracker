@@ -336,6 +336,27 @@
   </div>
 </div>
 
+<!-- نافذة حول التطبيق والمطوّر (About) -->
+<div id="aboutModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal('aboutModal')">
+  <div class="modal-card about-modal-card">
+    <div class="about-hero" dir="ltr">
+      <button type="button" class="about-close-btn" onclick="closeModal('aboutModal')" aria-label="Close">✖</button>
+      <div class="about-app-name">MorbidityPro — ECHO 23028</div>
+      <div class="about-platform-pill">Offline • Android / Windows / Web</div>
+    </div>
+    <div class="about-body" dir="ltr">
+      <div class="about-role-label">Developer</div>
+      <div class="about-dev-name">Dr. Amir Almaazi</div>
+      <div class="about-email-row">
+        <a href="mailto:amiralmaazi@gmail.com" class="about-email-link">✉ amiralmaazi@gmail.com</a>
+        <button type="button" class="about-copy-btn" onclick="copyDevEmail()" title="Copy Email" aria-label="Copy Email">📋</button>
+      </div>
+      <hr class="about-divider">
+      <div class="about-copyright">&copy; 2027 All Rights Reserved.</div>
+    </div>
+  </div>
+</div>
+
 <!-- الشريط العلوي -->
 <header class="app-header">
   <div class="header-top">
@@ -347,6 +368,7 @@
       <span id="edewsAlertBadge" class="badge-edews hidden" onclick="switchTab('analytics')">🚨 eDEWS: 0</span>
       <span class="badge-total-db" id="totalDbBadge">الذاكرة: 0</span>
       <span class="badge-serial" id="nextSerialBadge">الحالة القادمة: #1</span>
+      <button type="button" class="about-icon-btn" onclick="openModal('aboutModal')" title="About" aria-label="About">ⓘ</button>
     </div>
   </div>
   <div class="controls-bar">
@@ -609,14 +631,30 @@
   </section>
 </main>
 
-<!-- تذييل التطبيق -->
-<footer class="app-footer">
-  <span>تطوير الدكتور أمير المعازي</span>
-</footer>
-
 <!-- ربط وحدات التطبيق ومحرك تصدير قالب ECHO 23028 الرسمي -->
 <script src="data.js"></script>
 <script src="excel-exporter.js"></script>
 <script src="app.js"></script>
+<script>
+function copyDevEmail() {
+  const email = 'amiralmaazi@gmail.com';
+  const done = () => { if (typeof showToast === 'function') showToast('📋 تم نسخ البريد الإلكتروني: ' + email); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(email).then(done).catch(() => fallbackCopyEmail(email, done));
+  } else {
+    fallbackCopyEmail(email, done);
+  }
+}
+function fallbackCopyEmail(text, cb) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); if (cb) cb(); } catch (e) {}
+  document.body.removeChild(ta);
+}
+</script>
 </body>
 </html>
