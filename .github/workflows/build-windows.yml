@@ -1,0 +1,253 @@
+name: Build ECHO Morbidity Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CSC_IDENTITY_AUTO_DISCOVERY: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 3. Prepare Offline Desktop App & Bundle Libraries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "desktop/www/lib", "desktop/build" | Out-Null
+
+          Copy-Item index.html, styles.css, data.js, excel-exporter.js, app.js, manifest.json -Destination "desktop/www/"
+          if (Test-Path "template.xlsx") {
+            Copy-Item "template.xlsx" -Destination "desktop/www/"
+          }
+
+          # Download XLSX & JSZip locally so the Windows app works offline
+          Invoke-WebRequest -Uri "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" -OutFile "desktop/www/lib/xlsx.full.min.js"
+          Invoke-WebRequest -Uri "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" -OutFile "desktop/www/lib/jszip.min.js"
+
+          # Patch index.html to remove cordova.js and point to local offline libraries
+          $htmlPath = Join-Path (Get-Location) "desktop\www\index.html"
+          $html = [System.IO.File]::ReadAllText($htmlPath, [System.Text.Encoding]::UTF8)
+          $html = $html.Replace('<script src="cordova.js"></script>', '')
+          $html = $html.Replace('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js', 'lib/xlsx.full.min.js')
+          $html = $html.Replace('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js', 'lib/jszip.min.js')
+          [System.IO.File]::WriteAllText($htmlPath, $html, [System.Text.UTF8Encoding]::new($false))
+
+          # Prepare 512x512 icon if icon.png exists in repository
+          if (Test-Path "icon.png") {
+            $srcIcon = (Resolve-Path "icon.png").Path
+            $dstIcon = Join-Path (Get-Location) "desktop\build\icon.png"
+            powershell.exe -NoProfile -Command "Add-Type -AssemblyName System.Drawing; `$img=[System.Drawing.Image]::FromFile('$srcIcon'); `$bmp=New-Object System.Drawing.Bitmap(512,512); `$g=[System.Drawing.Graphics]::FromImage(`$bmp); `$g.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; `$g.DrawImage(`$img,0,0,512,512); `$bmp.Save('$dstIcon',[System.Drawing.Imaging.ImageFormat]::Png); `$g.Dispose(); `$bmp.Dispose(); `$img.Dispose()"
+            if (-not (Test-Path $dstIcon)) {
+              Copy-Item $srcIcon -Destination $dstIcon
+            }
+          }
+
+          $runNum = "${{ github.run_number }}"
+          $hasIcon = Test-Path "desktop/build/icon.png"
+          $winIconLine = if ($hasIcon) { '      "icon": "build/icon.png",' } else { '' }
+
+          $pkgJson = @"
+          {
+            "name": "morbidity-pro-echo23028",
+            "productName": "MorbidityPro ECHO 23028",
+            "version": "1.0.$runNum",
+            "description": "ECHO 23028 Morbidity & IMCI Tracker Pro - Offline Desktop Application",
+            "author": "Dr. Amir Al_maazi",
+            "main": "main.js",
+            "scripts": {
+              "dist": "electron-builder --win portable --x64"
+            },
+            "devDependencies": {
+              "electron": "^32.2.5",
+              "electron-builder": "^25.1.8"
+            },
+            "build": {
+              "appId": "com.echo.morbiditypro.desktop",
+              "productName": "MorbidityPro ECHO 23028",
+              "asar": true,
+              "files": [
+                "main.js",
+                "www/**/*",
+                "build/**/*"
+              ],
+              "win": {
+          $winIconLine
+                "target": [
+                  {
+                    "target": "portable",
+                    "arch": ["x64"]
+                  }
+                ]
+              },
+              "portable": {
+                "artifactName": "MorbidityPro-ECHO23028-Windows.exe"
+              }
+            }
+          }
+          "@
+          $pkgClean = ($pkgJson -split "`r?`n" | Where-Object { $_.Trim() -ne '' }) -join "`n"
+          $pkgPath = Join-Path (Get-Location) "desktop\package.json"
+          [System.IO.File]::WriteAllText($pkgPath, $pkgClean, [System.Text.UTF8Encoding]::new($false))
+
+          $mainJs = @'
+          const { app, BrowserWindow, protocol, shell } = require('electron');
+          const path = require('path');
+          const fs = require('fs');
+
+          const APP_SCHEME = 'app';
+          const APP_HOST = 'morbiditypro';
+
+          // Register a fixed secure origin (app://morbiditypro) so localStorage & IndexedDB
+          // persist permanently across restarts and updates, and fetch('./template.xlsx') works offline.
+          protocol.registerSchemesAsPrivileged([
+            {
+              scheme: APP_SCHEME,
+              privileges: {
+                standard: true,
+                secure: true,
+                supportFetchAPI: true,
+                corsEnabled: true,
+                stream: true
+              }
+            }
+          ]);
+
+          const MIME_TYPES = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon'
+          };
+
+          let mainWindow = null;
+
+          const gotTheLock = app.requestSingleInstanceLock();
+          if (!gotTheLock) {
+            app.quit();
+          } else {
+            app.on('second-instance', () => {
+              if (mainWindow) {
+                if (mainWindow.isMinimized()) mainWindow.restore();
+                mainWindow.focus();
+              }
+            });
+          }
+
+          function createMainWindow() {
+            const iconPath = path.join(__dirname, 'build', 'icon.png');
+            const winOptions = {
+              width: 1280,
+              height: 820,
+              minWidth: 920,
+              minHeight: 640,
+              title: 'ECHO 23028 Morbidity & IMCI Tracker Pro',
+              autoHideMenuBar: true,
+              backgroundColor: '#f1f5f9',
+              webPreferences: {
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: false
+              }
+            };
+            if (fs.existsSync(iconPath)) {
+              winOptions.icon = iconPath;
+            }
+
+            mainWindow = new BrowserWindow(winOptions);
+            mainWindow.maximize();
+
+            // Native Windows Save Dialog pre-filled with the Downloads folder & official filename
+            mainWindow.webContents.session.on('will-download', (event, item) => {
+              const fileName = item.getFilename();
+              const downloadsDir = app.getPath('downloads');
+              item.setSaveDialogOptions({
+                title: 'حفظ الملف - MorbidityPro',
+                defaultPath: path.join(downloadsDir, fileName)
+              });
+            });
+
+            mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+              if (/^https?:\/\//i.test(url)) {
+                shell.openExternal(url);
+              }
+              return { action: 'deny' };
+            });
+
+            mainWindow.loadURL(`${APP_SCHEME}://${APP_HOST}/index.html`);
+
+            mainWindow.on('closed', () => {
+              mainWindow = null;
+            });
+          }
+
+          app.whenReady().then(() => {
+            const wwwRoot = path.join(__dirname, 'www');
+
+            protocol.handle(APP_SCHEME, (request) => {
+              try {
+                const reqUrl = new URL(request.url);
+                let relPath = decodeURIComponent(reqUrl.pathname || '/index.html');
+                if (relPath === '/' || !relPath) relPath = '/index.html';
+                const safeRel = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
+                const fullPath = path.join(wwwRoot, safeRel);
+
+                if (!fullPath.startsWith(wwwRoot) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+                  return new Response('Not Found', { status: 404 });
+                }
+
+                const ext = path.extname(fullPath).toLowerCase();
+                const mime = MIME_TYPES[ext] || 'application/octet-stream';
+                const data = fs.readFileSync(fullPath);
+                return new Response(data, {
+                  status: 200,
+                  headers: { 'Content-Type': mime }
+                });
+              } catch (err) {
+                return new Response('Internal Error', { status: 500 });
+              }
+            });
+
+            createMainWindow();
+
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') app.quit();
+          });
+          '@
+          $mainPath = Join-Path (Get-Location) "desktop\main.js"
+          [System.IO.File]::WriteAllText($mainPath, $mainJs, [System.Text.UTF8Encoding]::new($false))
+
+      - name: 4. Install Electron & Build Portable Windows EXE
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          npm install
+          npm run dist
+
+      - name: 5. Upload Ready Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: MorbidityPro-ECHO23028-Windows-EXE
+          path: desktop/dist/MorbidityPro-ECHO23028-Windows.exe
