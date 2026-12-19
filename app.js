@@ -13,7 +13,8 @@ const KEYS = {
   MEMBER_NAME: 'ECHO23028_MEMBER_NAME_V1',
   CYCLES: 'ECHO23028_CYCLES_V1',
   GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
-  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1'
+  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V1',
+  GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1'
 };
 
 let deviceId = '';
@@ -2390,8 +2391,122 @@ function getSavedGeminiApiKey() {
   try { return (localStorage.getItem(KEYS.GEMINI_KEY) || '').trim(); } catch (e) { return ''; }
 }
 
+const DEFAULT_GEMINI_MODELS = [
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (سريع ودقيق - موصى به)' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (خفيف للمستخدمين الجدد)' }
+];
+
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-exp',
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro-vision'
+]);
+
 function getSavedGeminiModel() {
-  try { return (localStorage.getItem(KEYS.GEMINI_MODEL) || 'gemini-2.5-flash').trim(); } catch (e) { return 'gemini-2.5-flash'; }
+  try {
+    let saved = (localStorage.getItem(KEYS.GEMINI_MODEL) || '').trim();
+    if (!saved || DEPRECATED_GEMINI_MODELS.has(saved)) {
+      saved = 'gemini-3.8-flash';
+      localStorage.setItem(KEYS.GEMINI_MODEL, saved);
+    }
+    return saved;
+  } catch (e) {
+    return 'gemini-3.8-flash';
+  }
+}
+
+function populateGeminiModelSelect(extraIds, selectedId) {
+  const sel = document.getElementById('geminiModelSelect');
+  if (!sel) return;
+  const seen = new Set();
+  const list = [];
+
+  const pushOpt = (id, label) => {
+    const clean = String(id || '').replace(/^models\//, '').trim();
+    if (!clean || seen.has(clean) || DEPRECATED_GEMINI_MODELS.has(clean)) return;
+    seen.add(clean);
+    list.push({ id: clean, label: label || clean });
+  };
+
+  if (Array.isArray(extraIds)) {
+    extraIds.forEach(m => {
+      if (typeof m === 'string') pushOpt(m, m);
+      else if (m && m.id) pushOpt(m.id, m.label || m.id);
+    });
+  }
+  DEFAULT_GEMINI_MODELS.forEach(m => pushOpt(m.id, m.label));
+
+  const target = String(selectedId || getSavedGeminiModel()).replace(/^models\//, '').trim();
+  if (target && !seen.has(target)) pushOpt(target, target);
+
+  sel.innerHTML = list.map(m =>
+    `<option value="${escapeHtmlAttr(m.id)}">${escapeHtmlAttr(m.label)}</option>`
+  ).join('');
+  sel.value = seen.has(target) ? target : list[0].id;
+}
+
+async function fetchAvailableGeminiModels(showFeedback) {
+  const apiKey = (document.getElementById('geminiApiKeyInput') && document.getElementById('geminiApiKeyInput').value.trim()) || getSavedGeminiApiKey();
+  if (!apiKey) {
+    if (showFeedback) showToast('⚠️ الصق مفتاح Gemini API أولاً ثم اضغط 🔄 لجلب النماذج المتاحة');
+    return [];
+  }
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(url);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
+      if (showFeedback) showToast('⚠️ تعذر جلب النماذج: ' + msg);
+      return [];
+    }
+    const rawModels = Array.isArray(data.models) ? data.models : [];
+    const usable = rawModels
+      .filter(m => {
+        const name = String(m.name || '').replace(/^models\//, '');
+        const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+        if (!methods.includes('generateContent')) return false;
+        if (!/^gemini/i.test(name)) return false;
+        if (/(embedding|aqa|imagen|veo|tts|audio|robotics|computer-use)/i.test(name)) return false;
+        if (DEPRECATED_GEMINI_MODELS.has(name)) return false;
+        return true;
+      })
+      .map(m => {
+        const id = String(m.name || '').replace(/^models\//, '');
+        return { id, label: m.displayName ? `${id} — ${m.displayName}` : id };
+      });
+
+    usable.sort((a, b) => {
+      const score = id => {
+        let s = 0;
+        if (/flash/i.test(id)) s += 50;
+        if (/lite/i.test(id)) s -= 5;
+        if (/pro/i.test(id)) s += 30;
+        const ver = id.match(/gemini-(\d+(?:\.\d+)?)/i);
+        if (ver) s += parseFloat(ver[1]) * 10;
+        if (/(preview|exp)/i.test(id)) s -= 3;
+        return s;
+      };
+      return score(b.id) - score(a.id);
+    });
+
+    if (usable.length) {
+      try { localStorage.setItem(KEYS.GEMINI_MODELS_CACHE, JSON.stringify(usable)); } catch (e) {}
+      const current = getSavedGeminiModel();
+      const chosen = usable.some(m => m.id === current) ? current : usable[0].id;
+      populateGeminiModelSelect(usable, chosen);
+      if (showFeedback) showToast(`✅ تم تحديث القائمة: ${usable.length} نموذج متاح لمفتاحك`);
+    } else if (showFeedback) {
+      showToast('⚠️ لم يتم العثور على نماذج جديدة — استخدم الخيارات الافتراضية');
+    }
+    return usable.map(m => m.id);
+  } catch (err) {
+    if (showFeedback) showToast('⚠️ تعذر الاتصال لجلب النماذج: ' + (err.message || err));
+    return [];
+  }
 }
 
 function updateScanApiStatusUI() {
@@ -2414,8 +2529,10 @@ function openScanRegisterModal() {
 
   const keyInput = document.getElementById('geminiApiKeyInput');
   if (keyInput) keyInput.value = getSavedGeminiApiKey();
-  const modelSel = document.getElementById('geminiModelSelect');
-  if (modelSel) modelSel.value = getSavedGeminiModel();
+
+  let cachedModels = [];
+  try { cachedModels = JSON.parse(localStorage.getItem(KEYS.GEMINI_MODELS_CACHE) || '[]'); } catch (e) {}
+  populateGeminiModelSelect(cachedModels, getSavedGeminiModel());
 
   updateScanApiStatusUI();
   openModal('scanRegisterModal');
@@ -2437,7 +2554,7 @@ function toggleGeminiKeyVisibility() {
 
 function saveGeminiApiSettings() {
   const key = (document.getElementById('geminiApiKeyInput').value || '').trim();
-  const model = (document.getElementById('geminiModelSelect').value || 'gemini-2.5-flash').trim();
+  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.8-flash').trim();
   try {
     if (key) localStorage.setItem(KEYS.GEMINI_KEY, key);
     else localStorage.removeItem(KEYS.GEMINI_KEY);
@@ -2784,9 +2901,28 @@ function loadExtractedRowsIntoReview(rawArray) {
   showToast(`✅ تم استخراج ${normalized.length} حالة — راجعها واضغط «اعتماد وإضافة»`);
 }
 
+async function callGeminiGenerateContent(apiKey, modelName, requestBody) {
+  const cleanModel = String(modelName || '').replace(/^models\//, '').trim();
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(requestBody)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const apiMsg = (data && data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
+    const err = new Error(apiMsg);
+    err.status = res.status;
+    err.model = cleanModel;
+    throw err;
+  }
+  return { data, model: cleanModel };
+}
+
 async function runGeminiRegisterScan() {
   const apiKey = (document.getElementById('geminiApiKeyInput').value || '').trim() || getSavedGeminiApiKey();
-  const model = (document.getElementById('geminiModelSelect').value || getSavedGeminiModel()).trim();
+  const selectedModel = (document.getElementById('geminiModelSelect').value || getSavedGeminiModel()).trim();
   if (!apiKey) {
     showToast('⚠️ أدخل مفتاح Gemini API أولاً، أو استخدم تبويب «استيراد سريع بدون API»');
     return;
@@ -2802,35 +2938,75 @@ async function runGeminiRegisterScan() {
   btn.disabled = true;
   btn.textContent = '⏳ جاري تحليل صورة السجل بالذكاء الاصطناعي...';
   prog.classList.remove('hidden');
-  prog.textContent = `⏳ جاري قراءة الصفوف ومطابقة التشخيصات الـ 55 عبر ${model}...`;
+
+  const requestBody = {
+    contents: [{
+      parts: [
+        { text: buildRegisterExtractionPrompt() },
+        { inlineData: { mimeType: scanImageMime, data: scanImageBase64 } }
+      ]
+    }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: 'application/json'
+    }
+  };
 
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const body = {
-      contents: [{
-        parts: [
-          { text: buildRegisterExtractionPrompt() },
-          { inlineData: { mimeType: scanImageMime, data: scanImageBase64 } }
-        ]
-      }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json'
+    const tried = new Set();
+    const queue = [selectedModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+    let fetchedLiveList = false;
+    let successResult = null;
+    let lastError = null;
+
+    while (queue.length > 0) {
+      const candidate = String(queue.shift() || '').replace(/^models\//, '').trim();
+      if (!candidate || tried.has(candidate)) continue;
+      tried.add(candidate);
+
+      prog.textContent = `⏳ جاري قراءة الصفوف ومطابقة التشخيصات الـ 55 عبر ${candidate}...`;
+      try {
+        successResult = await callGeminiGenerateContent(apiKey, candidate, requestBody);
+        break;
+      } catch (err) {
+        lastError = err;
+        const msg = String(err.message || '');
+        const isModelIssue = err.status === 404 ||
+          /(no longer available|not found|not supported|deprecated|please update your code to use models\/)/i.test(msg);
+
+        if (!isModelIssue) {
+          throw err;
+        }
+
+        // استخراج اسم النموذج البديل تلقائياً من رسالة Google إن وُجد
+        const recMatch = msg.match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
+        if (recMatch && recMatch[1] && !tried.has(recMatch[1])) {
+          queue.unshift(recMatch[1]);
+        }
+
+        // إذا فشلت النماذج الأولية، اجلب القائمة الحية المتاحة لمفتاح المستخدم تلقائياً
+        if (queue.length === 0 && !fetchedLiveList) {
+          fetchedLiveList = true;
+          prog.textContent = '🔄 النموذج غير متاح — جاري البحث تلقائياً عن أحدث نموذج فعّال لمفتاحك...';
+          const liveModels = await fetchAvailableGeminiModels(false);
+          liveModels.slice(0, 4).forEach(m => { if (!tried.has(m)) queue.push(m); });
+        }
       }
-    };
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const apiMsg = (data && data.error && data.error.message) ? data.error.message : `HTTP ${res.status}`;
-      throw new Error(apiMsg);
     }
 
+    if (!successResult) {
+      throw lastError || new Error('تعذر إيجاد نموذج Gemini متاح لهذا المفتاح');
+    }
+
+    // حفظ النموذج الناجح تلقائياً للمرات القادمة
+    if (successResult.model && successResult.model !== selectedModel) {
+      try { localStorage.setItem(KEYS.GEMINI_MODEL, successResult.model); } catch (e) {}
+      let cached = [];
+      try { cached = JSON.parse(localStorage.getItem(KEYS.GEMINI_MODELS_CACHE) || '[]'); } catch (e) {}
+      populateGeminiModelSelect(cached, successResult.model);
+    }
+
+    const data = successResult.data;
     const aiText = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts)
       ? data.candidates[0].content.parts.map(p => p.text || '').join('\n')
       : '';
