@@ -227,8 +227,8 @@
           </div>
           <div class="row-gap">
             <select id="geminiModelSelect" class="form-input flex-1" dir="ltr">
-              <option value="gemini-3.8-flash">gemini-3.8-flash (سريع ودقيق - موصى به)</option>
-              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (خفيف للمستخدمين الجدد)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (الأسرع - موصى به)</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash (دقة أعلى للخط الصعب)</option>
             </select>
             <button class="btn-action btn-facility" style="padding:7px 9px;" onclick="fetchAvailableGeminiModels(true)" title="جلب النماذج المتاحة لمفتاحك من Google">🔄</button>
             <button class="btn-action btn-excel" onclick="saveGeminiApiSettings()">💾 حفظ</button>
@@ -255,10 +255,32 @@
             <button class="btn-action btn-backup" onclick="rotateScanPreview(90)">↻ تدوير يمين 90°</button>
             <button class="btn-action btn-pdf" onclick="clearScanPreview()">🗑️ إزالة الصورة</button>
           </div>
-          <div style="font-size:11px;color:#475569;text-align:center;margin-top:4px;">💡 إذا كانت الصورة مقلوبة أو بالعرض (مثل السجل الأفقي)، استخدم زر التدوير لتعديل اتجاهها قبل الاستخراج لرفع الدقة.</div>
+          <div id="scanImageSizeInfo" style="font-size:11px;color:#0f766e;font-weight:800;text-align:center;margin-top:5px;"></div>
+          <div style="font-size:11px;color:#475569;text-align:center;margin-top:3px;">💡 إذا كانت الصورة مقلوبة أو بالعرض (مثل السجل الأفقي)، استخدم زر التدوير لتعديل اتجاهها قبل الاستخراج لرفع الدقة.</div>
         </div>
 
-        <button id="btnRunAiScan" class="btn-action btn-excel full-btn" style="margin-top:10px;padding:11px;" onclick="runGeminiRegisterScan()">✨ استخراج جميع الحالات من الصورة الآن</button>
+        <div class="row-gap" style="margin-top:10px;">
+          <select id="scanSpeedMode" class="form-input" style="max-width:255px;font-size:12px;" onchange="onScanSpeedModeChange()">
+            <option value="fast" selected>⚡ وضع السرعة الفائقة (موصى به)</option>
+            <option value="accurate">🔍 وضع الدقة العالية (للخط الصعب)</option>
+          </select>
+          <button id="btnRunAiScan" class="btn-action btn-excel flex-1" style="padding:11px;" onclick="runGeminiRegisterScan()">✨ استخراج جميع الحالات من الصورة الآن</button>
+          <button id="btnCancelAiScan" class="btn-action btn-pdf hidden" style="padding:11px 14px;" onclick="cancelGeminiRegisterScan()">✖ إلغاء</button>
+        </div>
+        <div id="scanProgressBox" class="scan-progress-box hidden">
+          <div class="scan-prog-head">
+            <span id="scanStageLabel" class="scan-stage-lbl">⏳ جاري تجهيز الصورة...</span>
+            <span id="scanPctBadge" class="scan-pct-badge">0%</span>
+          </div>
+          <div class="scan-prog-track">
+            <div id="scanProgressFill" class="scan-prog-fill" style="width:0%"></div>
+          </div>
+          <div class="scan-prog-meta">
+            <span id="scanEtaText" class="scan-eta-pill">⏳ المتبقي تقريباً: —</span>
+            <span id="scanLiveRowsBadge" class="scan-live-rows hidden">📋 تم استخراج: 0 حالة</span>
+            <span id="scanElapsedText" class="scan-elapsed-pill">⏱️ المنقضي: 0 ث</span>
+          </div>
+        </div>
         <div id="scanProgressText" class="scan-progress-msg hidden"></div>
       </div>
     </div>
