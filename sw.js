@@ -1,4 +1,4 @@
-const CACHE_NAME = 'echo-morbidity-pro-v16';
+const CACHE_NAME = 'echo-morbidity-pro-v17';
 const ASSETS = [
   './',
   './index.html',
