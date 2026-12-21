@@ -227,8 +227,10 @@
           </div>
           <div class="row-gap">
             <select id="geminiModelSelect" class="form-input flex-1" dir="ltr">
-              <option value="gemini-3.8-flash">gemini-3.8-flash (الافتراضي - سريع ودقيق)</option>
-              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (بديل خفيف)</option>
+              <option value="gemini-4-helium" selected>gemini-4-helium (الافتراضي - الأفضل للخط اليدوي)</option>
+              <option value="gemini-helium">gemini-helium (البديل الأول)</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash (البديل الثاني - سريع ودقيق)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (البديل الثالث - خفيف)</option>
             </select>
             <button class="btn-action btn-facility" style="padding:7px 9px;" onclick="fetchAvailableGeminiModels(true)" title="جلب النماذج المتاحة لمفتاحك من Google">🔄</button>
             <button class="btn-action btn-excel" onclick="saveGeminiApiSettings()">💾 حفظ</button>
@@ -261,8 +263,8 @@
 
         <div class="row-gap" style="margin-top:10px;">
           <select id="scanSpeedMode" class="form-input" style="max-width:255px;font-size:12px;" onchange="onScanSpeedModeChange()">
-            <option value="fast" selected>⚡ وضع السرعة الفائقة (موصى به)</option>
-            <option value="accurate">🔍 وضع الدقة العالية (للخط الصعب)</option>
+            <option value="accurate" selected>🔍 وضع الدقة العالية (للخط الصعب - موصى به)</option>
+            <option value="fast">⚡ وضع السرعة الفائقة</option>
           </select>
           <button id="btnRunAiScan" class="btn-action btn-excel flex-1" style="padding:11px;" onclick="runGeminiRegisterScan()">✨ استخراج جميع الحالات من الصورة الآن</button>
           <button id="btnCancelAiScan" class="btn-action btn-pdf hidden" style="padding:11px 14px;" onclick="cancelGeminiRegisterScan()">✖ إلغاء</button>
