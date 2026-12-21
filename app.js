@@ -13,7 +13,7 @@ const KEYS = {
   MEMBER_NAME: 'ECHO23028_MEMBER_NAME_V1',
   CYCLES: 'ECHO23028_CYCLES_V1',
   GEMINI_KEY: 'ECHO23028_GEMINI_API_KEY_V1',
-  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V2',
+  GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V3',
   GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1',
   GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1',
   GEMINI_THINKING_CACHE: 'ECHO23028_GEMINI_THINKING_CACHE_V1'
@@ -2398,8 +2398,10 @@ function getSavedGeminiApiKey() {
 }
 
 const DEFAULT_GEMINI_MODELS = [
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (الافتراضي - سريع ودقيق)' },
-  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (بديل خفيف)' }
+  { id: 'gemini-4-helium', label: 'gemini-4-helium (الافتراضي - الأفضل للخط اليدوي)' },
+  { id: 'gemini-helium', label: 'gemini-helium (البديل الأول)' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (البديل الثاني - سريع ودقيق)' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (البديل الثالث - خفيف)' }
 ];
 
 const DEPRECATED_GEMINI_MODELS = new Set([
@@ -2415,12 +2417,12 @@ function getSavedGeminiModel() {
   try {
     let saved = (localStorage.getItem(KEYS.GEMINI_MODEL) || '').trim();
     if (!saved || DEPRECATED_GEMINI_MODELS.has(saved)) {
-      saved = 'gemini-3.8-flash';
+      saved = 'gemini-4-helium';
       localStorage.setItem(KEYS.GEMINI_MODEL, saved);
     }
     return saved;
   } catch (e) {
-    return 'gemini-3.8-flash';
+    return 'gemini-4-helium';
   }
 }
 
@@ -2437,13 +2439,15 @@ function populateGeminiModelSelect(extraIds, selectedId) {
     list.push({ id: clean, label: label || clean });
   };
 
+  // وضع النماذج الأربعة المعتمدة أولاً دائماً بالترتيب المحدد
+  DEFAULT_GEMINI_MODELS.forEach(m => pushOpt(m.id, m.label));
+
   if (Array.isArray(extraIds)) {
     extraIds.forEach(m => {
       if (typeof m === 'string') pushOpt(m, m);
       else if (m && m.id) pushOpt(m.id, m.label || m.id);
     });
   }
-  DEFAULT_GEMINI_MODELS.forEach(m => pushOpt(m.id, m.label));
 
   const target = String(selectedId || getSavedGeminiModel()).replace(/^models\//, '').trim();
   if (target && !seen.has(target)) pushOpt(target, target);
@@ -2487,8 +2491,12 @@ async function fetchAvailableGeminiModels(showFeedback) {
 
     usable.sort((a, b) => {
       const score = id => {
+        if (id === 'gemini-4-helium') return 1000;
+        if (id === 'gemini-helium') return 950;
+        if (id === 'gemini-3.8-flash') return 900;
+        if (id === 'gemini-3.5-flash-lite') return 850;
         let s = 0;
-        if (id === 'gemini-3.8-flash') s += 30;
+        if (/helium/i.test(id)) s += 80;
         if (/flash/i.test(id)) s += 55;
         if (/lite/i.test(id)) s -= 5;
         if (/pro/i.test(id)) s += 25;
@@ -2561,7 +2569,7 @@ function toggleGeminiKeyVisibility() {
 
 function saveGeminiApiSettings(silent) {
   const key = (document.getElementById('geminiApiKeyInput').value || '').trim();
-  const model = (document.getElementById('geminiModelSelect').value || 'gemini-3.8-flash').trim();
+  const model = (document.getElementById('geminiModelSelect').value || 'gemini-4-helium').trim();
   try {
     if (key) localStorage.setItem(KEYS.GEMINI_KEY, key);
     else localStorage.removeItem(KEYS.GEMINI_KEY);
@@ -2575,7 +2583,7 @@ function saveGeminiApiSettings(silent) {
 
 function getScanCompressionProfile() {
   const modeEl = document.getElementById('scanSpeedMode');
-  const isAccurate = modeEl && modeEl.value === 'accurate';
+  const isAccurate = !modeEl || modeEl.value !== 'fast';
   return isAccurate
     ? { maxSide: 1750, quality: 0.82, label: 'دقة عالية' }
     : { maxSide: 1280, quality: 0.72, label: 'سريع ومضغوط' };
@@ -3097,7 +3105,7 @@ function saveCachedThinkingPreset(modelName, modeKey, presetKey) {
 
 function buildThinkingPresetQueue(cleanModel, isFast) {
   const modeKey = isFast ? 'fast' : 'accurate';
-  const isGen3Plus = /^gemini-(?:[3-9]|flash-latest|pro-latest)/i.test(cleanModel);
+  const isGen3Plus = /^gemini-(?:[3-9]|flash-latest|pro-latest|helium|neon|argon|carbon|hydrogen)/i.test(cleanModel);
   const baseOrder = isFast
     ? (isGen3Plus ? ['minimal', 'low', 'budget0', 'none'] : ['budget0', 'minimal', 'low', 'none'])
     : (isGen3Plus ? ['low', 'budget1024', 'none'] : ['budget1024', 'low', 'none']);
@@ -3250,7 +3258,7 @@ async function runGeminiRegisterScan() {
   }
   saveGeminiApiSettings(true);
 
-  const isAccurate = document.getElementById('scanSpeedMode') && document.getElementById('scanSpeedMode').value === 'accurate';
+  const isAccurate = !document.getElementById('scanSpeedMode') || document.getElementById('scanSpeedMode').value !== 'fast';
   const modeKey = isAccurate ? 'accurate' : 'fast';
   const thinkingBudget = isAccurate ? 1024 : 0;
   const imgKB = Math.max(20, Math.round((scanImageBase64.length * 3) / 4 / 1024));
@@ -3359,8 +3367,9 @@ async function runGeminiRegisterScan() {
 
   try {
     const tried = new Set();
-    const queue = [selectedModel, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+    const queue = [selectedModel, 'gemini-4-helium', 'gemini-helium', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
     let fetchedLiveList = false;
+    let selectedModelUnavailable = false;
     let successResult = null;
     let lastError = null;
 
@@ -3400,11 +3409,16 @@ async function runGeminiRegisterScan() {
         }
         lastError = err;
         const msg = String(err.message || '');
-        const isModelIssue = err.status === 404 ||
+        const isModelUnavailable = err.status === 404 ||
           /(no longer available|not found|not supported|deprecated|please update your code to use models\/)/i.test(msg);
+        const isQuotaOrBusy = err.status === 429 || err.status === 503 ||
+          /(quota|rate limit|resource_exhausted|overloaded|temporarily unavailable|too many requests)/i.test(msg);
 
-        if (!isModelIssue) {
+        if (!isModelUnavailable && !isQuotaOrBusy) {
           throw err;
+        }
+        if (candidate === selectedModel && isModelUnavailable) {
+          selectedModelUnavailable = true;
         }
 
         phase = 'switching';
@@ -3427,7 +3441,8 @@ async function runGeminiRegisterScan() {
       throw lastError || new Error('تعذر إيجاد نموذج Gemini متاح لهذا المفتاح');
     }
 
-    if (successResult.model && successResult.model !== selectedModel) {
+    // تحديث النموذج المحفوظ فقط إذا كان النموذج الأصلي غير متاح نهائياً (وليس عند انتهاء الحصة المؤقت 429)
+    if (successResult.model && successResult.model !== selectedModel && selectedModelUnavailable) {
       try { localStorage.setItem(KEYS.GEMINI_MODEL, successResult.model); } catch (e) {}
       let cached = [];
       try { cached = JSON.parse(localStorage.getItem(KEYS.GEMINI_MODELS_CACHE) || '[]'); } catch (e) {}
