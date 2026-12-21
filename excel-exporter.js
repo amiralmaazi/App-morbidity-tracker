@@ -535,9 +535,7 @@ function populateDayOpsMap(ops, dayIdx, dayDateStr, bucket, siteName, doctorName
   const serialDate = isoDateToExcelSerial(dayDateStr);
 
   ops[R(3, 8)] = { kind: 'str', val: siteName };
-  ops[R(3, 9)] = dayIdx === 0
-    ? { kind: 'numStrict', val: serialDate }
-    : { kind: 'formulaCache', val: serialDate, isStr: false };
+  ops[R(3, 9)] = { kind: 'numStrict', val: serialDate };
   ops[R(3, 10)] = { kind: 'str', val: doctorName };
 
   ops[R(32, 10)] = { kind: 'num', val: bucket.triageF };
@@ -703,9 +701,9 @@ function populateWeeklySummaryOpsMap(ops, wkSum, startISO, endISO, siteName, doc
   ops['AB198'] = { kind: 'formulaCache', val: wkSum.ghoF + wkSum.ghoM };
 }
 
-function populateMonthlyOpsMap(ops, mSum, weekStartDates, siteName, doctorName, commentsObj) {
+function populateMonthlyOpsMap(ops, mSum, weekFirstDates, weekMidDates, siteName, doctorName, commentsObj) {
   const R = (c, r) => `${colNumToLet(c)}${r}`;
-  const midDate = weekStartDates[2] || weekStartDates[0];
+  const midDate = weekFirstDates[2] || weekFirstDates[0];
   ops['C8'] = { kind: 'formulaCache', val: siteName, isStr: true };
   ops['C9'] = { kind: 'formulaCache', val: isoDateToExcelSerial(midDate), isStr: false };
   ops['C10'] = { kind: 'formulaCache', val: doctorName, isStr: true };
@@ -770,11 +768,11 @@ function populateMonthlyOpsMap(ops, mSum, weekStartDates, siteName, doctorName, 
   });
   ops['AH87'] = { kind: 'formulaCache', val: mSum.drugsTot };
 
-  const w1d3 = addDaysISO(weekStartDates[0], 2);
-  const w2d3 = addDaysISO(weekStartDates[1] || weekStartDates[0], 2);
-  const lastIdx = weekStartDates.length - 1;
-  const wPrevD3 = addDaysISO(weekStartDates[Math.max(0, lastIdx - 1)], 2);
-  const wLastD3 = addDaysISO(weekStartDates[lastIdx], 2);
+  const w1d3 = weekMidDates[0] || addDaysISO(weekFirstDates[0], 2);
+  const w2d3 = weekMidDates[1] || w1d3;
+  const lastIdx = weekMidDates.length - 1;
+  const wPrevD3 = weekMidDates[Math.max(0, lastIdx - 1)] || w1d3;
+  const wLastD3 = weekMidDates[lastIdx] || w1d3;
   const af80Date = Number(w1d3.slice(8, 10)) > 25 ? w1d3 : w2d3;
   const ag80Date = Number(wLastD3.slice(8, 10)) > 25 ? wPrevD3 : wLastD3;
   const af80Minus2 = addDaysISO(af80Date, -2);
@@ -862,12 +860,82 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
     }))
   ];
 
+  // Smart 5-day slot allocator: ensures every active working day gets its own exact daily table
+  // (never merges Tue/Wed into Mon just because Fri/Sat were empty weekend days in the 7-day window)
+  const getIsoDowUTC = (isoStr) => {
+    const [yy, mm, dd] = String(isoStr).split('-').map(Number);
+    return new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay(); // 0=Sun..4=Thu, 5=Fri, 6=Sat
+  };
+
+  const buildWeekFiveSlots = (wStart, wEnd, emptyWk, activeDatesArr) => {
+    const chosen = [];
+    const chosenSet = new Set();
+
+    // 1. Always assign every active date (with cases/referrals/triage/GHO) first
+    const exactLimit = Math.min(5, activeDatesArr.length);
+    for (let i = 0; i < exactLimit; i++) {
+      const ds = activeDatesArr[i];
+      if (!chosenSet.has(ds)) {
+        chosenSet.add(ds);
+        chosen.push(ds);
+      }
+    }
+
+    // 2. Fill remaining empty slots (up to 5) with working days (Sun-Thu) before weekend days (Sat, Fri)
+    if (!emptyWk && chosen.length < 5 && wStart <= wEnd) {
+      const calDays = [];
+      let cur = wStart;
+      while (cur <= wEnd && calDays.length < 14) {
+        calDays.push(cur);
+        cur = addDaysISO(cur, 1);
+      }
+      for (let i = 0; i < calDays.length && chosen.length < 5; i++) {
+        const ds = calDays[i];
+        const dow = getIsoDowUTC(ds);
+        if (dow !== 5 && dow !== 6 && !chosenSet.has(ds)) {
+          chosenSet.add(ds);
+          chosen.push(ds);
+        }
+      }
+      for (const wkndDow of [6, 5]) {
+        for (let i = 0; i < calDays.length && chosen.length < 5; i++) {
+          const ds = calDays[i];
+          if (getIsoDowUTC(ds) === wkndDow && !chosenSet.has(ds)) {
+            chosenSet.add(ds);
+            chosen.push(ds);
+          }
+        }
+      }
+    }
+
+    chosen.sort();
+
+    // 3. Pad trailing dates only if the week span itself has fewer than 5 calendar days (e.g. short W5)
+    let padCursor = chosen.length ? chosen[chosen.length - 1] : addDaysISO(wStart, -1);
+    while (chosen.length < 5) {
+      padCursor = addDaysISO(padCursor, 1);
+      chosen.push(padCursor);
+    }
+
+    const hasOverflow = activeDatesArr.length > 5;
+    return chosen.map((slotDate, k) => ({
+      slotDate,
+      matchDate: (dStr) => {
+        if (emptyWk || dStr < wStart || dStr > wEnd) return false;
+        // Only if a clinic genuinely recorded 6 or 7 distinct days in one week do we fold days 6-7 into slot 5
+        if (hasOverflow && k === 4) return dStr >= chosen[4];
+        return dStr === slotDate;
+      }
+    }));
+  };
+
   const weeklySummaries = [];
-  const weekStartDates = [];
+  const weekFirstDates = [];
+  const weekMidDates = [];
   const numWeeks = weekNames.length;
 
   for (let w = 0; w < numWeeks; w++) {
-    // Fixed official week start: W1 = 26th prev month, W2 = +7d, W3 = +14d, W4 = +21d, W5 = +28d
+    // Fixed official week start: W1 = cycleStartISO, W2 = +7d, W3 = +14d, W4 = +21d, W5 = +28d
     const weekStartISO = addDaysISO(cycleStartISO, w * 7);
     const isLastWeek = (w === numWeeks - 1);
     const rawWeekEndISO = addDaysISO(weekStartISO, 6);
@@ -876,26 +944,35 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
 
     const wkCases = isEmptyWeek ? [] : monthCases.filter(c => c.date >= weekStartISO && c.date <= weekEndISO);
     const wkRefs = isEmptyWeek ? [] : monthRefs.filter(r => r.date >= weekStartISO && r.date <= weekEndISO);
-    weekStartDates.push(weekStartISO);
+
+    // Collect all distinct dates that have actual data in this week
+    const activeDateSet = new Set();
+    wkCases.forEach(c => { if (c && c.date) activeDateSet.add(String(c.date).slice(0, 10)); });
+    wkRefs.forEach(r => { if (r && r.date) activeDateSet.add(String(r.date).slice(0, 10)); });
+    if (!isEmptyWeek) {
+      Object.entries(dailyOpsObj || {}).forEach(([dStr, v]) => {
+        if (dStr >= weekStartISO && dStr <= weekEndISO && v) {
+          const opsTot = (Number(v.triageF) || 0) + (Number(v.triageM) || 0) + (Number(v.ghoF) || 0) + (Number(v.ghoM) || 0);
+          if (opsTot > 0) activeDateSet.add(dStr);
+        }
+      });
+    }
+    const activeDatesSorted = Array.from(activeDateSet).sort();
+    const weekSlots = buildWeekFiveSlots(weekStartISO, weekEndISO, isEmptyWeek, activeDatesSorted);
+
+    weekFirstDates.push(weekSlots[0].slotDate);
+    weekMidDates.push(weekSlots[2].slotDate);
 
     const dayBuckets = [];
     const sheetOps = {};
 
     for (let k = 0; k < 5; k++) {
-      const slotDate = addDaysISO(weekStartISO, k);
-      const isLastSlot = (k === 4);
-      const matchSlot = (dStr) => {
-        if (isEmptyWeek) return false;
-        const diff = daysBetweenISO(weekStartISO, dStr);
-        return isLastSlot ? (diff >= 4) : (diff === k);
-      };
-
-      const dCases = wkCases.filter(c => matchSlot(c.date));
-      const dRefs = wkRefs.filter(r => matchSlot(r.date));
+      const { slotDate, matchDate } = weekSlots[k];
+      const dCases = wkCases.filter(c => matchDate(String(c.date || '').slice(0, 10)));
+      const dRefs = wkRefs.filter(r => matchDate(String(r.date || '').slice(0, 10)));
       const dOps = { triageF: 0, triageM: 0, ghoF: 0, ghoM: 0 };
       Object.entries(dailyOpsObj || {}).forEach(([dStr, v]) => {
-        if (isEmptyWeek) return;
-        if (dStr >= weekStartISO && dStr <= weekEndISO && matchSlot(dStr)) {
+        if (matchDate(dStr) && v) {
           dOps.triageF += Number(v.triageF) || 0;
           dOps.triageM += Number(v.triageM) || 0;
           dOps.ghoF += Number(v.ghoF) || 0;
@@ -910,7 +987,7 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
 
     const wkSum = sumDayBuckets(dayBuckets);
     weeklySummaries.push(wkSum);
-    populateWeeklySummaryOpsMap(sheetOps, wkSum, weekStartISO, addDaysISO(weekStartISO, 4), siteName, doctorName);
+    populateWeeklySummaryOpsMap(sheetOps, wkSum, weekSlots[0].slotDate, weekSlots[4].slotDate, siteName, doctorName);
 
     const sheetPath = sheetPaths[weekNames[w]];
     const rawXml = await zip.file(sheetPath).async('string');
@@ -923,7 +1000,7 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
     monthlySum.totalEdewsWeekly = weeklySummaries.reduce((a, w) => a + w.edewsWeekly, 0);
 
     const monthlyOps = {};
-    populateMonthlyOpsMap(monthlyOps, monthlySum, weekStartDates, siteName, doctorName, diagCommentsObj || {});
+    populateMonthlyOpsMap(monthlyOps, monthlySum, weekFirstDates, weekMidDates, siteName, doctorName, diagCommentsObj || {});
     const rawMonthlyXml = await zip.file(sheetPaths['Monthly']).async('string');
     zip.file(sheetPaths['Monthly'], patchWorksheetXml(rawMonthlyXml, monthlyOps));
   }
@@ -953,4 +1030,4 @@ async function exportExactOfficialEchoExcel(allCasesArr, dailyOpsObj, standalone
   const fname = `YEM-HOD-ECHO 23028-HCs-Morbidity Report-${siteName}-${mLabel}.xlsx`.replace(/[\\/:*?"<>|]/g, '_');
 
   return { pureBase64, filename: fname };
-                        }
+}
