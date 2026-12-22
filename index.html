@@ -129,10 +129,22 @@
 
 <!-- نافذة دمج الفريق والنسخ الاحتياطي الأوفلاين -->
 <div id="backupModal" class="modal-backdrop hidden">
-  <div class="modal-card">
+  <div class="modal-card modal-card-team">
     <div class="modal-head">
-      <h3>👥 مركز دمج الفريق والنسخ الاحتياطي الأوفلاين</h3>
+      <h3>👥 مركز دمج الفريق والنسخ الاحتياطي وسجل النسخ المدمجة</h3>
       <button class="btn-action btn-pdf" onclick="closeModal('backupModal')">✖</button>
+    </div>
+
+    <!-- شريط التراجع الفوري داخل مركز الدمج -->
+    <div id="autoUndoBanner" class="undo-banner hidden">
+      <div class="undo-banner-info">
+        <strong id="autoUndoLabel">↩️ متاح تراجع عن آخر عملية</strong>
+        <span id="autoUndoTime"></span>
+      </div>
+      <div class="row-gap">
+        <button type="button" class="btn-action btn-edit" onclick="performAutoUndo()">↩️ تراجع فوري</button>
+        <button type="button" class="btn-action btn-backup" style="padding:6px 9px;" onclick="dismissUndoBanner()" title="إخفاء">✖</button>
+      </div>
     </div>
 
     <div class="panel-box team-id-box">
@@ -167,9 +179,12 @@
         <label><input type="radio" name="restoreMode" value="merge" checked> 🤝 دمج ذكي للفريق (يحفظ حالات الجميع بدون تكرار)</label>
         <label><input type="radio" name="restoreMode" value="replace"> ⚠️ استبدال الكل</label>
       </div>
-      <div style="margin-bottom:8px;">
+      <div class="merge-opts-stack">
         <label class="inline-check">
           <input type="checkbox" id="chkKeepFacilityOnMerge" checked> 🔒 الاحتفاظ بإعدادات المرفق واسم المنسق الحالية (لا تستبدلها ببيانات المُرسل)
+        </label>
+        <label class="inline-check" style="color:#6d28d9;">
+          <input type="checkbox" id="chkAutoReplaceSameSender"> 🔄 استبدال تلقائي لنسخة نفس الزميل السابقة عند تداخل التواريخ (بدلاً من السؤال في كل مرة)
         </label>
       </div>
       <button class="btn-action btn-backup full-btn" onclick="document.getElementById('restoreInput').click()">📂 اختيار ملف أو عدة ملفات من الفريق دفعة واحدة (JSON / TXT / Excel)</button>
@@ -185,6 +200,23 @@
       <div class="row-gap" style="margin-top:8px;">
         <button class="btn-action btn-excel flex-1" onclick="closeModal('backupModal'); exportOfficialExcel('save');">📥 حفظ Excel الموحد بالجهاز</button>
         <button class="btn-action btn-share flex-1" onclick="closeModal('backupModal'); exportOfficialExcel('share');">📤 إرسال نسخة Excel الموحد</button>
+      </div>
+    </div>
+
+    <!-- 3. سجل النسخ المدمجة لكل دورة مع المعاينة والتعديل والحذف -->
+    <div class="panel-box batch-registry-box">
+      <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+        <div class="panel-title" style="margin:0;color:#1e293b;">🗂️ 3. سجل النسخ المدمجة (<span id="mergedBatchesCountBadge">0</span>) — معاينة / تعديل / حذف:</div>
+        <div class="row-gap">
+          <select id="batchCycleFilter" class="mini-select" onchange="renderMergedBatchesUI()">
+            <option value="all">كل الدورات</option>
+          </select>
+        </div>
+      </div>
+      <div id="mergedBatchesList" class="batches-list"></div>
+      <div id="legacyDevicesSection" class="legacy-devices-wrap hidden">
+        <div class="legacy-devices-title">📦 مساهمات أجهزة سابقة (دُمجت قبل تفعيل سجل النسخ):</div>
+        <div id="legacyDevicesList" class="batches-list"></div>
       </div>
     </div>
   </div>
@@ -338,6 +370,105 @@
   </div>
 </div>
 
+<!-- نافذة معاينة حالات نسخة مدمجة -->
+<div id="batchPreviewModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal('batchPreviewModal')">
+  <div class="modal-card modal-card-wide">
+    <div class="modal-head">
+      <h3 id="batchPreviewTitle">👁️ معاينة حالات النسخة المدمجة</h3>
+      <button class="btn-action btn-pdf" onclick="closeModal('batchPreviewModal')">✖</button>
+    </div>
+    <div id="batchPreviewSummary" class="batch-preview-summary"></div>
+    <div class="table-wrap-rtl" style="max-height:52vh;overflow-y:auto;border:1px solid #cbd5e1;border-radius:8px;">
+      <table class="log-table">
+        <thead>
+          <tr>
+            <th>#</th><th>التاريخ</th><th>الوقت</th><th>الجنس</th><th>العمر</th><th>الحالة</th><th>الفئة</th><th>التشخيص</th><th>إجراء</th>
+          </tr>
+        </thead>
+        <tbody id="batchPreviewTbody"></tbody>
+      </table>
+    </div>
+    <div id="batchPreviewExtras" class="mini-list" style="margin-top:10px;"></div>
+    <div class="row-gap" style="margin-top:12px;justify-content:flex-end;">
+      <button class="btn-action btn-backup" onclick="closeModal('batchPreviewModal')">إغلاق</button>
+    </div>
+  </div>
+</div>
+
+<!-- نافذة تعديل نسخة مدمجة (الاسم / الملاحظة / تصحيح التاريخ جماعياً) -->
+<div id="batchEditModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal('batchEditModal')">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="batchEditTitle">✏️ تعديل النسخة المدمجة</h3>
+      <button class="btn-action btn-pdf" onclick="closeModal('batchEditModal')">✖</button>
+    </div>
+    <div id="batchEditInfo" class="panel-box" style="font-size:12px;font-weight:700;color:#334155;"></div>
+    <div class="form-group">
+      <label>اسم المُرسل / عضو الفريق (يُحدّث على جميع حالات النسخة):</label>
+      <input id="batchEditSenderInput" class="form-input" placeholder="مثال: د. أحمد">
+    </div>
+    <div id="batchEditNoteWrap" class="form-group">
+      <label>ملاحظة المنسق للنسخة (اختياري):</label>
+      <input id="batchEditNoteInput" class="form-input" placeholder="مثال: نسخة مصححة ومراجعة...">
+    </div>
+    <div class="panel-box" style="background:#f5f3ff;border-color:#c4b5fd;">
+      <div class="panel-title" style="color:#5b21b6;">📅 تصحيح تاريخ حالات هذه النسخة دفعة واحدة (اختياري):</div>
+      <div class="grid-2">
+        <div class="form-group" style="margin-bottom:0;">
+          <label>التاريخ المراد تغييره:</label>
+          <select id="batchEditFromDate" class="form-input"></select>
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label>التاريخ الجديد الصحيح:</label>
+          <input type="date" id="batchEditToDate" class="form-input">
+        </div>
+      </div>
+      <div style="font-size:11px;color:#5b21b6;margin-top:6px;">
+        💡 إذا أخطأ الزميل في تاريخ جهازه، اختر «جميع تواريخ النسخة» ثم حدد التاريخ الصحيح لنقل الحالات والإحالات والفرز تلقائياً.
+      </div>
+    </div>
+    <div class="row-gap">
+      <button class="btn-action btn-excel flex-1" onclick="saveBatchEdit()">💾 حفظ التعديلات</button>
+      <button class="btn-action btn-backup" onclick="closeModal('batchEditModal')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- نافذة استبدال نسخة الزميل السابقة عند اكتشاف تداخل -->
+<div id="replaceColleagueModal" class="modal-backdrop hidden">
+  <div class="modal-card modal-card-team" style="max-width:660px;">
+    <div class="modal-head">
+      <h3>🔄 تم اكتشاف نسخة سابقة لنفس الزميل</h3>
+      <button class="btn-action btn-pdf" onclick="confirmReplaceColleagueAction('cancel')">✖</button>
+    </div>
+    <p style="font-size:12.5px;color:#334155;margin:0 0 10px 0;line-height:1.55;">
+      الملف الجديد الوارد يتطابق مع نسخة مدمجة مسبقاً لنفس الزميل وفي نفس التواريخ. اختر كيف تريد التعامل مع النسخة القديمة (سيتم حفظ لقطة تراجع تلقائية قبل أي تغيير):
+    </p>
+    <div id="replaceConflictList" class="batches-list" style="margin-bottom:12px;"></div>
+    <div class="row-gap" style="flex-direction:column;align-items:stretch;">
+      <button class="btn-action btn-cycle full-btn" onclick="confirmReplaceColleagueAction('replace')">🔄 استبدال النسخة السابقة بالجديدة (يحذف المتداخلة ثم يدمج الجديدة)</button>
+      <button class="btn-action btn-excel full-btn" onclick="confirmReplaceColleagueAction('merge')">🤝 دمج مع الإبقاء على السابقة (بدون تكرار)</button>
+      <button class="btn-action btn-backup full-btn" onclick="confirmReplaceColleagueAction('cancel')">✖ إلغاء الاستيراد</button>
+    </div>
+  </div>
+</div>
+
+<!-- نافذة فحص الجودة السريع قبل تصدير Excel -->
+<div id="qualityCheckModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal('qualityCheckModal')">
+  <div class="modal-card modal-card-team" style="max-width:680px;">
+    <div class="modal-head">
+      <h3 id="qcModalTitle">✅ فحص الجودة السريع قبل تصدير Excel</h3>
+      <button class="btn-action btn-pdf" onclick="closeModal('qualityCheckModal')">✖</button>
+    </div>
+    <div id="qcSummaryBanner" class="qc-summary-bar"></div>
+    <div id="qcFindingsList" class="qc-findings-list"></div>
+    <div class="row-gap" style="margin-top:12px;">
+      <button id="qcProceedBtn" class="btn-action btn-excel flex-1" style="padding:11px;" onclick="proceedExportFromQualityCheck()">📥 متابعة وتصدير Excel الآن</button>
+      <button class="btn-action btn-backup" style="padding:11px 14px;" onclick="closeModal('qualityCheckModal')">🔧 مراجعة البيانات</button>
+    </div>
+  </div>
+</div>
+
 <!-- نافذة حول التطبيق والمطوّر (About) -->
 <div id="aboutModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal('aboutModal')">
   <div class="modal-card about-modal-card">
@@ -398,6 +529,13 @@
 </nav>
 
 <main class="container">
+  <div id="globalUndoBar" class="global-undo-bar hidden">
+    <span id="globalUndoText">↩️ آخر عملية: —</span>
+    <div class="row-gap">
+      <button type="button" class="btn-action btn-edit" style="padding:5px 10px;font-size:11.5px;" onclick="performAutoUndo()">↩️ تراجع</button>
+      <button type="button" class="btn-action btn-backup" style="padding:5px 8px;font-size:11px;" onclick="dismissUndoBanner()" title="إخفاء">✖</button>
+    </div>
+  </div>
   <!-- التبويب 1: الإدخال السريع والسجل التسلسلي -->
   <section id="tab-entry">
     <div class="scan-entry-strip">
@@ -619,6 +757,7 @@
         </div>
       </div>
       <div class="row-gap">
+        <button class="btn-action btn-backup" onclick="openQualityCheckModal('check')">✅ فحص الجودة</button>
         <button class="btn-action btn-excel" onclick="exportOfficialExcel('save')">📥 حفظ Excel في الجهاز</button>
         <button class="btn-action btn-excel-share" onclick="exportOfficialExcel('share')">📤 إرسال نسخة Excel</button>
       </div>
