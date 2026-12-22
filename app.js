@@ -16,7 +16,8 @@ const KEYS = {
   GEMINI_MODEL: 'ECHO23028_GEMINI_MODEL_V3',
   GEMINI_MODELS_CACHE: 'ECHO23028_GEMINI_MODELS_CACHE_V1',
   GEMINI_SCAN_STATS: 'ECHO23028_GEMINI_SCAN_STATS_V1',
-  GEMINI_THINKING_CACHE: 'ECHO23028_GEMINI_THINKING_CACHE_V1'
+  GEMINI_THINKING_CACHE: 'ECHO23028_GEMINI_THINKING_CACHE_V1',
+  MERGE_BATCHES: 'ECHO23028_MERGE_BATCHES_V1'
 };
 
 let deviceId = '';
@@ -103,6 +104,13 @@ let dailyOps = {};       // { 'YYYY-MM-DD': { triageF, triageM, ghoF, ghoM } }
 let standaloneRefs = []; // [{ uid, date, type, gender, ageGroup, cash, comment }]
 let diagComments = {};   // { diagId: { hfmd: '', hfam: '' } }
 let reportingCycles = {}; // { 'YYYY-MM': { start: 'YYYY-MM-DD', end: 'YYYY-MM-DD' } }
+let mergeBatches = [];    // [{ id, mergedAt, sourceType, fileName, senderDeviceId, senderName, note, dateMin, dateMax, cycles, ... }]
+let lastUndoMeta = null;
+let lastUndoSnapshotStr = '';
+let pendingMergeContext = null;
+let activeBatchEditTarget = null;
+let activeBatchPreviewTarget = null;
+let pendingQualityExport = null;
 
 let facility = {
   presetId: 'almaqayit',
@@ -233,12 +241,13 @@ function saveAllState() {
   try { localStorage.setItem(KEYS.FACILITY, JSON.stringify(facility)); } catch (e) {}
   try { localStorage.setItem(KEYS.PINS, JSON.stringify(pinned)); } catch (e) {}
   try { localStorage.setItem(KEYS.CYCLES, JSON.stringify(reportingCycles)); } catch (e) {}
+  try { localStorage.setItem(KEYS.MERGE_BATCHES, JSON.stringify(mergeBatches)); } catch (e) {}
   try {
     const req = indexedDB.open('ECHO23028_DB', 1);
     req.onupgradeneeded = e => e.target.result.createObjectStore('store');
     req.onsuccess = e => {
       const tx = e.target.result.transaction('store', 'readwrite');
-      tx.objectStore('store').put(JSON.stringify({ allCases, dailyOps, standaloneRefs, diagComments, facility, reportingCycles }), 'snapshot');
+      tx.objectStore('store').put(JSON.stringify({ allCases, dailyOps, standaloneRefs, diagComments, facility, reportingCycles, mergeBatches }), 'snapshot');
     };
   } catch (e) {}
 }
@@ -253,6 +262,7 @@ function loadAllState(cb) {
   try { const x = localStorage.getItem(KEYS.FACILITY); if (x) facility = { ...facility, ...JSON.parse(x) }; } catch (e) {}
   try { const x = localStorage.getItem(KEYS.PINS); if (x) pinned = { ...pinned, ...JSON.parse(x) }; } catch (e) {}
   try { const x = localStorage.getItem(KEYS.CYCLES); if (x) reportingCycles = JSON.parse(x) || {}; } catch (e) {}
+  try { const x = localStorage.getItem(KEYS.MERGE_BATCHES); if (x) { const mb = JSON.parse(x); mergeBatches = Array.isArray(mb) ? mb : []; } } catch (e) {}
 
   // تحديث اسم الطبيب الرسمي لوحدة المقايط تلقائياً إلى Dr. AmirAl_maazi إذا كان يحمل القيمة الافتراضية القديمة
   if (facility.presetId === 'almaqayit' || String(facility.shortName || '').toLowerCase().includes('almaqayit')) {
@@ -292,59 +302,105 @@ function loadAllState(cb) {
     });
   }
   recalculateDailySerials();
+  loadUndoSnapshotFromIDB();
   cb();
+}
+
+function excelValueToIsoDate(val, fallbackIso) {
+  const fb = fallbackIso || new Date().toISOString().split('T')[0];
+  if (val === null || val === undefined || val === '') return fb;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
+  if (typeof val === 'number' && isFinite(val) && val > 20000 && val < 90000) {
+    const dt = new Date(Date.UTC(1899, 11, 30 + Math.round(val)));
+    if (!isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+  }
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dmy = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const mon = Number(dmy[2]);
+    let yr = Number(dmy[3]);
+    if (yr < 100) yr += 2000;
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  const numS = Number(s);
+  if (isFinite(numS) && numS > 20000 && numS < 90000) {
+    const dt = new Date(Date.UTC(1899, 11, 30 + Math.round(numS)));
+    if (!isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+  }
+  return fb;
 }
 
 function normalizeRecord(r, idx, ctxDevId, ctxMemberName) {
   if (!r || typeof r !== 'object') return null;
-  let diagId = Number(r.diagId ?? r.id ?? r['Diagnosis #'] ?? 0);
+  let diagId = Number(r.diagId ?? r.id ?? r['Diagnosis #'] ?? r['رقم التشخيص'] ?? 0);
   let diagObj = DIAGNOSES.find(d => d.id === diagId);
-  if (!diagObj && (r.diagName || r['Diagnosis Name'])) {
-    const nm = String(r.diagName || r['Diagnosis Name']).toLowerCase().trim();
+  const rawDiagName = r.diagName ?? r['Diagnosis Name'] ?? r['Diagnosis'] ?? r['التشخيص'] ?? '';
+  if (!diagObj && rawDiagName) {
+    const nm = String(rawDiagName).toLowerCase().trim();
     diagObj = DIAGNOSES.find(d => d.name.toLowerCase() === nm);
+    if (!diagObj && typeof resolveDiagnosisIdFromText === 'function') {
+      const res = resolveDiagnosisIdFromText(null, rawDiagName);
+      if (res && res.matched) diagObj = DIAGNOSES.find(d => d.id === res.diagId);
+    }
   }
   if (!diagObj) return null;
 
-  const rawGen = String(r.gender ?? r['Gender'] ?? 'Female').toLowerCase().trim();
-  let gender = (rawGen === 'male' || rawGen === 'm' || rawGen === 'ذكر') ? 'Male' : 'Female';
+  const rawGen = String(r.gender ?? r['Gender'] ?? r['الجنس'] ?? 'Female').toLowerCase().trim();
+  let gender = (rawGen === 'male' || rawGen === 'm' || rawGen.startsWith('ذكر') || rawGen === 'ذ') ? 'Male' : 'Female';
   if (diagObj.id === 48 || diagObj.id === 49) gender = 'Female';
 
-  const rawAge = String(r.ageGroup ?? r['Age Group'] ?? '5-14 years');
-  let ageGroup = '5-14 years';
+  const rawAgeVal = r.ageGroup ?? r['Age Group'] ?? r['الفئة العمرية'] ?? r.age ?? r['Age'] ?? r['العمر'] ?? '5-14 years';
+  const rawAge = String(rawAgeVal).trim();
+  let ageGroup = '';
+  let inferredElderly65 = false;
   if (rawAge.includes('0-6')) ageGroup = '0-6 months';
   else if (rawAge.includes('7-59')) ageGroup = '7-59 months';
   else if (rawAge.includes('5-14') || rawAge.includes('5Y')) ageGroup = '5-14 years';
   else if (rawAge.includes('15-18') || rawAge.includes('15Y')) ageGroup = '15-18 years';
   else if (rawAge.includes('19-49') || rawAge.includes('19Y')) ageGroup = '19-49 years';
   else if (rawAge.includes('50')) ageGroup = '>= 50 years';
+  else if (typeof parseRawAgeToEchoGroup === 'function') {
+    const ar = parseRawAgeToEchoGroup(rawAge, '', false);
+    ageGroup = ar.ageGroup;
+    inferredElderly65 = Boolean(ar.elderly65);
+  } else {
+    ageGroup = '5-14 years';
+  }
 
-  const rawType = String(r.caseType ?? r['Case Type'] ?? 'New').toLowerCase();
-  const caseType = rawType.includes('follow') ? 'Follow up' : 'New';
-  const rawBen = String(r.benType ?? r['Beneficiary Type'] ?? caseType).toLowerCase();
-  const benType = rawBen.includes('follow') ? 'Follow up' : 'New';
+  const rawType = String(r.caseType ?? r['Case Type'] ?? r['نوع الحالة'] ?? 'New').toLowerCase();
+  const caseType = /(follow|fu|repeat|سابق|متابع|متكرر)/.test(rawType) ? 'Follow up' : 'New';
+  const rawBen = String(r.benType ?? r['Beneficiary Type'] ?? r['حالة المستفيد'] ?? caseType).toLowerCase();
+  const benType = /(follow|fu|repeat|سابق|متابع|متكرر)/.test(rawBen) ? 'Follow up' : 'New';
 
-  const rawSpec = String(r.specialGroup ?? r['Special Group'] ?? 'Host').toLowerCase();
+  const rawSpec = String(r.specialGroup ?? r['Special Group'] ?? r['الفئة الخاصة'] ?? r['الفئة'] ?? r['ملاحظات'] ?? 'Host').toLowerCase();
   let specialGroup = 'Host';
-  if (rawSpec.includes('idp')) specialGroup = 'IDPs';
-  else if (rawSpec.includes('mig')) specialGroup = 'Migrants';
-  else if (rawSpec.includes('dis')) specialGroup = 'Disability';
+  if (/(idp|نازح|نزوح)/.test(rawSpec)) specialGroup = 'IDPs';
+  else if (/(mig|مهاجر|لاجئ)/.test(rawSpec)) specialGroup = 'Migrants';
+  else if (/(dis|اعاق|إعاق|معاق)/.test(rawSpec)) specialGroup = 'Disability';
 
-  const date = String(r.date ?? r['Date'] ?? new Date().toISOString().split('T')[0]).slice(0, 10);
+  const date = excelValueToIsoDate(r.date ?? r['Date'] ?? r['التاريخ'], new Date().toISOString().split('T')[0]);
   return {
     uid: String(r.uid || (Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 6))),
     serial: Number(r.serial || idx + 1),
     date,
-    time: String(r.time ?? r['Time'] ?? '08:00').slice(0, 5),
+    time: String(r.time ?? r['Time'] ?? r['الوقت'] ?? '08:00').slice(0, 5),
     gender, ageGroup, caseType, benType, specialGroup,
     diagId: diagObj.id,
     diagName: diagObj.name,
-    elderly65: Boolean(r.elderly65),
+    elderly65: Boolean(r.elderly65) || inferredElderly65,
     vitA: Boolean(r.vitA),
     referral: r.referral || null,
     restrictedDrugs: Array.isArray(r.restrictedDrugs) ? r.restrictedDrugs : [],
     deviceId: String(r.deviceId || ctxDevId || ''),
     enteredBy: String(r.enteredBy || ctxMemberName || ''),
     updatedAt: Number(r.updatedAt) || 0,
+    batchId: r.batchId ? String(r.batchId) : '',
     _hasExplicitUid: Boolean(r.uid)
   };
 }
@@ -890,16 +946,31 @@ function deleteCase(uid) {
   saveAllState();
   refreshAllViews();
   renderQuickPicks();
+  if (activeBatchPreviewTarget && !document.getElementById('batchPreviewModal').classList.contains('hidden')) {
+    renderBatchPreviewContent();
+  }
+  if (!document.getElementById('backupModal').classList.contains('hidden')) {
+    document.getElementById('modalTotalCases').textContent = allCases.length;
+    updateBackupScopePreview();
+    renderMergedBatchesUI();
+  }
   showToast('🗑️ تم حذف الحالة');
 }
 
 function clearCurrentDayCases() {
   const d = document.getElementById('workDate').value;
-  if (!confirm(`مسح جميع حالات يوم ${d}؟`)) return;
+  const dayCnt = allCases.filter(c => c.date === d).length;
+  if (!dayCnt) return showToast(`لا توجد حالات مسجلة في يوم ${d}`);
+  if (!confirm(`مسح جميع حالات يوم ${d} (${dayCnt} حالة)؟\n(يمكنك التراجع فوراً عبر زر التراجع التلقائي)`)) return;
+  captureUndoSnapshot(`مسح حالات يوم ${d} (${dayCnt} حالة)`);
   allCases = allCases.filter(c => c.date !== d);
   saveAllState();
   refreshAllViews();
   renderQuickPicks();
+  if (!document.getElementById('backupModal').classList.contains('hidden')) {
+    renderMergedBatchesUI();
+  }
+  showToast(`🗑️ تم مسح ${dayCnt} حالة ليوم ${d} — يمكنك التراجع فوراً`);
 }
 
 // -------------------- السجل اليومي --------------------
@@ -1727,7 +1798,7 @@ async function shareBase64File(pureBase64, filename, mimeType, chooserTitle) {
 // -------------------- تصدير ملف Excel الرسمي المطابق للقالب 100% (حفظ في الجهاز / إرسال نسخة) --------------------
 let pendingExcelExportMode = 'save';
 
-async function exportOfficialExcel(mode) {
+async function exportOfficialExcel(mode, skipQualityCheck) {
   const actionMode = mode === 'share' ? 'share' : 'save';
   const tpl = await resolveTemplateSource();
   if (!tpl) {
@@ -1738,14 +1809,24 @@ async function exportOfficialExcel(mode) {
     return;
   }
 
+  const targetMonth = document.getElementById('reportMonthPicker').value || getAppReportingMonthForDate(document.getElementById('workDate').value);
+  const cycleBounds = getAppReportingMonthBounds(targetMonth);
+
+  if (!skipQualityCheck) {
+    const qc = runPreExportQualityCheck(targetMonth, cycleBounds);
+    if (qc.shouldPromptBeforeExport) {
+      openQualityCheckModal(actionMode, targetMonth, cycleBounds, qc);
+      return;
+    }
+    showToast('✅ اجتاز التقرير فحص الجودة بنجاح — جاري تجهيز Excel...');
+  }
+
   const overlay = document.getElementById('captureOverlay');
   const statusEl = document.getElementById('captureStatusText');
   statusEl.textContent = `جاري تعبئة القالب الرسمي (${(tpl.meta && tpl.meta.name) || 'ECHO 23028'}) بجميع الألوان والشعارات والمعادلات...`;
   overlay.classList.remove('hidden');
 
   try {
-    const targetMonth = document.getElementById('reportMonthPicker').value || getAppReportingMonthForDate(document.getElementById('workDate').value);
-    const cycleBounds = getAppReportingMonthBounds(targetMonth);
     const { pureBase64, filename } = await exportExactOfficialEchoExcel(
       allCases, dailyOps, standaloneRefs, diagComments, facility, targetMonth, cycleBounds
     );
@@ -1895,7 +1976,8 @@ function buildTeamExportPayload(scope) {
       dailyOps: expOps,
       standaloneRefs: expRefs,
       diagComments,
-      reportingCycles
+      reportingCycles,
+      ...(scope === 'all' ? { mergeBatches } : {})
     }
   };
 }
@@ -1917,6 +1999,9 @@ function openBackupModal() {
   const idBadge = document.getElementById('deviceIdBadge');
   if (idBadge) idBadge.textContent = getOrCreateDeviceId();
   updateBackupScopePreview();
+  updateUndoBannersUI();
+  populateBatchCycleFilter(true);
+  renderMergedBatchesUI();
   openModal('backupModal');
 }
 
@@ -1953,9 +2038,88 @@ function copyBackupToClipboard() {
   if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => showToast('📋 تم نسخ كود الفريق للحافظة — الصقه في واتساب')).catch(() => {});
 }
 
-// دمج مصدر واحد (ملف JSON أو Excel أو نص) وإرجاع إحصائية تفصيلية دقيقة
-function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
+function formatArabicDateTimeShort(isoStr) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return String(isoStr).slice(0, 16).replace('T', ' ');
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${day}/${m}/${y} ${hh}:${mm}`;
+}
+
+function detectSourceType(sourceLabel, parsed) {
+  if (parsed && parsed.importedFromExcel) return 'excel';
+  const nm = String(sourceLabel || '').toLowerCase();
+  if (/\.(xlsx|xls|xlsm|csv)$/.test(nm)) return 'excel';
+  if (nm.includes('نص ملصق')) return 'text';
+  return 'json';
+}
+
+function normalizeSenderKey(name) {
+  return String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function normalizeFileStem(fname) {
+  return String(fname || '')
+    .toLowerCase()
+    .replace(/\.(json|xlsx|xls|xlsm|csv|txt)$/i, '')
+    .replace(/\s*\(\d+\)\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collectDatesFromParsedSource(parsed) {
+  const ds = new Set();
+  if (!parsed || typeof parsed !== 'object') return ds;
+  const rawObj = (typeof parsed.snapshot === 'string')
+    ? (() => { try { return JSON.parse(parsed.snapshot); } catch (e) { return parsed; } })()
+    : parsed;
+  const arr = Array.isArray(rawObj)
+    ? rawObj
+    : (Array.isArray(rawObj.allCases) ? rawObj.allCases
+      : Array.isArray(rawObj.cases) ? rawObj.cases
+      : Array.isArray(rawObj.records) ? rawObj.records
+      : Array.isArray(rawObj.data) ? rawObj.data : []);
+  arr.forEach(r => {
+    if (!r || typeof r !== 'object') return;
+    const rawD = r.date ?? r['Date'] ?? r['التاريخ'];
+    if (rawD !== null && rawD !== undefined && rawD !== '') {
+      ds.add(excelValueToIsoDate(rawD, ''));
+    }
+  });
+  if (rawObj && !Array.isArray(rawObj)) {
+    if (Array.isArray(rawObj.standaloneRefs)) {
+      rawObj.standaloneRefs.forEach(r => {
+        if (r && r.date) ds.add(String(r.date).slice(0, 10));
+      });
+    }
+    if (rawObj.dailyOps && typeof rawObj.dailyOps === 'object') {
+      Object.entries(rawObj.dailyOps).forEach(([dt, v]) => {
+        if (!v) return;
+        const tot = (Number(v.triageF) || 0) + (Number(v.triageM) || 0) + (Number(v.ghoF) || 0) + (Number(v.ghoM) || 0);
+        if (tot > 0 || (v.byDevice && Object.keys(v.byDevice).length > 0)) {
+          ds.add(String(dt).slice(0, 10));
+        }
+      });
+    }
+  }
+  ds.delete('');
+  return ds;
+}
+
+// دمج مصدر واحد (ملف JSON أو Excel أو نص) مع تتبع كامل لكل نسخة مدمجة (batchId)
+function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility, opts) {
+  const options = opts || {};
+  const batchId = options.batchId || makeUniqueUid('BATCH');
+  const sourceType = options.sourceType || detectSourceType(sourceLabel, parsed);
+  const preserveBatchIds = Boolean(options.preserveExistingBatchIds);
+  const skipBatchCreate = Boolean(options.skipBatchCreate);
+
   const stats = {
+    batchId,
     file: sourceLabel,
     sender: (parsed && parsed.sender && parsed.sender.name) || (parsed && parsed.facility && parsed.facility.doctor) || sourceLabel,
     casesAdded: 0,
@@ -1968,6 +2132,10 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
 
   const srcDevId = (parsed && parsed.sender && parsed.sender.deviceId) || ('SRC_' + sourceLabel.replace(/\W+/g, '').slice(0, 12));
   const srcName = stats.sender;
+  const touchedDates = new Set();
+  const opsContrib = {};
+  const commentChanges = {};
+  const updatedCaseBackups = [];
 
   if (parsed && typeof parsed.snapshot === 'string') {
     try { parsed = JSON.parse(parsed.snapshot); } catch (e) {}
@@ -1980,7 +2148,6 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
       : Array.isArray(parsed.data) ? parsed.data : []);
   const cleanCases = rawList.map((r, i) => normalizeRecord(r, i, srcDevId, srcName)).filter(Boolean);
 
-  // بناء فهرس الحالات الحالية بالـ uid الفريد + مفتاح احتياطي للملفات القديمة جداً بدون uid
   const uidIndex = new Map();
   const legacyKeySet = new Set();
   allCases.forEach((c, idx) => {
@@ -1995,9 +2162,13 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
     if (hasUid && uidIndex.has(item.uid)) {
       const existingIdx = uidIndex.get(item.uid);
       const existing = allCases[existingIdx];
-      // إذا قام الزميل بتعديل نفس الحالة لاحقاً (updatedAt أحدث)، نحدّثها تلقائياً
       if ((item.updatedAt || 0) > (existing.updatedAt || 0)) {
-        allCases[existingIdx] = { ...existing, ...item };
+        if (updatedCaseBackups.length < 300) {
+          updatedCaseBackups.push({ uid: existing.uid, prev: JSON.parse(JSON.stringify(existing)), nextUpdatedAt: item.updatedAt });
+        }
+        const keepBatch = existing.batchId || '';
+        allCases[existingIdx] = { ...existing, ...item, batchId: keepBatch, _lastUpdateBatchId: batchId };
+        touchedDates.add(item.date);
         stats.casesUpdated++;
       } else {
         stats.casesSkipped++;
@@ -2012,20 +2183,22 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
     }
 
     if (!hasUid) item.uid = `${srcDevId}_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    if (!preserveBatchIds || !item.batchId) {
+      item.batchId = batchId;
+    }
     allCases.push(item);
     uidIndex.set(item.uid, allCases.length - 1);
     legacyKeySet.add(legacyKey);
+    touchedDates.add(item.date);
     stats.casesAdded++;
   });
 
   if (parsed && !Array.isArray(parsed)) {
-    // 1. بيانات المرفق (لا تُستبدل أثناء دمج الفريق إذا كان خيار الحماية مفعّلاً)
     if (parsed.facility && (mode === 'replace' || !keepFacility)) {
       facility = { ...facility, ...parsed.facility };
       syncFacilityUI();
     }
 
-    // 2. دمج الفرز التمريضي و GHO حسب كل جهاز (byDevice) بدون تصفير أو تكرار
     if (parsed.dailyOps && typeof parsed.dailyOps === 'object') {
       Object.entries(parsed.dailyOps).forEach(([dt, incRaw]) => {
         const incNorm = normalizeDailyOpsEntry(incRaw, srcDevId, srcName);
@@ -2037,10 +2210,13 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
         incDevs.forEach(([dev, v]) => {
           const sumV = (v.triageF || 0) + (v.triageM || 0) + (v.ghoF || 0) + (v.ghoM || 0);
           if (sumV === 0 && !curNorm.byDevice[dev]) return;
-          const prev = curNorm.byDevice[dev];
+          const prev = curNorm.byDevice[dev] ? JSON.parse(JSON.stringify(curNorm.byDevice[dev])) : null;
           if (!prev || (v.updatedAt || 0) >= (prev.updatedAt || 0)) {
-            curNorm.byDevice[dev] = { ...v };
+            curNorm.byDevice[dev] = { ...v, batchId: preserveBatchIds && v.batchId ? v.batchId : batchId };
+            if (!opsContrib[dt]) opsContrib[dt] = {};
+            opsContrib[dt][dev] = { prev };
             changed = true;
+            touchedDates.add(dt);
           }
         });
         if (changed) {
@@ -2050,7 +2226,6 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
       });
     }
 
-    // 3. دمج الإحالات المستقلة بدون تكرار عبر uid
     if (Array.isArray(parsed.standaloneRefs)) {
       const refIdxMap = new Map();
       standaloneRefs.forEach((r, idx) => {
@@ -2069,22 +2244,23 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
           gender: r.gender === 'Male' ? 'Male' : 'Female',
           ageGroup: r.ageGroup || '19-49 years',
           cash: Boolean(r.cash),
-          comment: String(r.comment || '')
+          comment: String(r.comment || ''),
+          batchId: (preserveBatchIds && r.batchId) ? String(r.batchId) : batchId
         };
         if (refIdxMap.has(cleanRef.uid)) {
           const exIdx = refIdxMap.get(cleanRef.uid);
           if ((cleanRef.updatedAt || 0) > (standaloneRefs[exIdx].updatedAt || 0)) {
-            standaloneRefs[exIdx] = cleanRef;
+            standaloneRefs[exIdx] = { ...cleanRef, batchId: standaloneRefs[exIdx].batchId || cleanRef.batchId };
           }
         } else {
           standaloneRefs.push(cleanRef);
           refIdxMap.set(cleanRef.uid, standaloneRefs.length - 1);
+          touchedDates.add(cleanRef.date);
           stats.refsAdded++;
         }
       });
     }
 
-    // 4. دمج ملاحظات التشخيصات (HFMD / HFAM) بدون مسح الملاحظات السابقة
     if (parsed.diagComments && typeof parsed.diagComments === 'object') {
       Object.entries(parsed.diagComments).forEach(([diagId, v]) => {
         if (!v || (!v.hfmd && !v.hfam)) return;
@@ -2100,13 +2276,18 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
         const nextHfmd = mergeTxt(cur.hfmd, v.hfmd);
         const nextHfam = mergeTxt(cur.hfam, v.hfam);
         if (nextHfmd !== cur.hfmd || nextHfam !== cur.hfam) {
+          commentChanges[diagId] = {
+            prevHfmd: cur.hfmd || '',
+            prevHfam: cur.hfam || '',
+            newHfmd: nextHfmd,
+            newHfam: nextHfam
+          };
           diagComments[diagId] = { hfmd: nextHfmd, hfam: nextHfam };
           stats.commentsMerged++;
         }
       });
     }
 
-    // 5. دمج الدورات الشهرية المخصصة إذا لم تكن مضبوطة محلياً
     if (parsed.reportingCycles && typeof parsed.reportingCycles === 'object') {
       Object.entries(parsed.reportingCycles).forEach(([ym, c]) => {
         if (c && c.start && c.end && !reportingCycles[ym]) {
@@ -2116,7 +2297,35 @@ function mergeSingleSourceIntoState(parsed, sourceLabel, mode, keepFacility) {
     }
   }
 
-  return stats;
+  let batchEntry = null;
+  if (!skipBatchCreate && (stats.casesAdded > 0 || stats.casesUpdated > 0 || stats.refsAdded > 0 || stats.opsDaysMerged > 0 || stats.commentsMerged > 0)) {
+    const sortedDates = Array.from(touchedDates).filter(Boolean).sort();
+    const cycleSet = new Set();
+    sortedDates.forEach(dt => cycleSet.add(getAppReportingMonthForDate(dt)));
+    batchEntry = {
+      id: batchId,
+      mergedAt: new Date().toISOString(),
+      sourceType,
+      fileName: sourceLabel,
+      senderDeviceId: srcDevId,
+      senderName: srcName,
+      note: '',
+      dateMin: sortedDates[0] || '',
+      dateMax: sortedDates[sortedDates.length - 1] || '',
+      cycles: Array.from(cycleSet).sort(),
+      casesAdded: stats.casesAdded,
+      casesUpdated: stats.casesUpdated,
+      casesSkipped: stats.casesSkipped,
+      refsAdded: stats.refsAdded,
+      opsDays: stats.opsDaysMerged,
+      commentsMerged: stats.commentsMerged,
+      opsContrib,
+      commentChanges,
+      updatedCaseBackups
+    };
+  }
+
+  return { stats, batchEntry };
 }
 
 function parseSmartBackupText(rawText) {
@@ -2225,6 +2434,345 @@ function isRecognizedBackupObject(obj) {
   );
 }
 
+function computeBytesHash32(bytes, fallbackSeed) {
+  let h = 0x811c9dc5;
+  if (bytes && bytes.length) {
+    const step = Math.max(1, Math.floor(bytes.length / 4096));
+    for (let i = 0; i < bytes.length; i += step) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    h ^= (bytes.length & 0xffffffff);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  } else {
+    const s = String(fallbackSeed || 'XLS');
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  }
+  return h.toString(36).toUpperCase().padStart(7, '0');
+}
+
+function getSheetCellObj(ws, colNum1, rowNum1) {
+  if (!ws) return null;
+  const colLet = (typeof colNumToLet === 'function')
+    ? colNumToLet(colNum1)
+    : (() => { let n = colNum1, s = ''; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; })();
+  return ws[`${colLet}${rowNum1}`] || null;
+}
+
+function readSheetNum(ws, colNum1, rowNum1) {
+  const cell = getSheetCellObj(ws, colNum1, rowNum1);
+  if (!cell || cell.v === null || cell.v === undefined || cell.v === '') return 0;
+  const n = Number(cell.v);
+  return (isFinite(n) && n > 0) ? Math.round(n) : 0;
+}
+
+function readSheetStr(ws, colNum1, rowNum1) {
+  const cell = getSheetCellObj(ws, colNum1, rowNum1);
+  if (!cell) return '';
+  if (cell.v !== null && cell.v !== undefined && String(cell.v).trim() !== '') return String(cell.v).trim();
+  if (cell.w && String(cell.w).trim() !== '') return String(cell.w).trim();
+  return '';
+}
+
+function isOfficialEchoWorkbook(wb) {
+  if (!wb || !Array.isArray(wb.SheetNames)) return false;
+  const names = wb.SheetNames;
+  const checkSheet = names.find(n => ['W1', 'W2', 'W3', 'W4', 'W5', 'Monthly'].includes(n));
+  if (!checkSheet) return false;
+  const ws = wb.Sheets[checkSheet];
+  if (!ws) return false;
+  const a13 = readSheetStr(ws, 1, 13).toUpperCase();
+  const a15 = readSheetStr(ws, 1, 15);
+  const b15 = readSheetStr(ws, 2, 15).toLowerCase();
+  return (a13 === 'A' && (a15 === '1' || a15 === '1.0')) || b15.includes('upper respiratory');
+}
+
+function parseOfficialEchoExcelWorkbook(wb, fname, bytes) {
+  const diagRows = (typeof ECHO_DIAG_ROWS !== 'undefined') ? ECHO_DIAG_ROWS : [
+    15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,
+    45,46,47,48,49, 51,52,53,54,55,56,57,58,59,60,61,62,63, 65,66, 68,69,70, 72,73,74
+  ];
+  const refRowsMap = (typeof ECHO_REF_ROWS !== 'undefined') ? ECHO_REF_ROWS : {
+    emergency_hosp: 81, sc: 82, ctc: 83, covid19: 84,
+    pregnancy: 85, delivery: 86, mental_health: 87, other: 88
+  };
+  const drugColsMap = (typeof ECHO_DRUG_COLS !== 'undefined') ? ECHO_DRUG_COLS : {
+    nifedipine: 26, methyldopa: 28, misoprostol: 30, hydralazine: 32, magnesium_sulfate: 33
+  };
+
+  const fileHash = computeBytesHash32(bytes, fname);
+  const srcDevId = `XLS_${fileHash}`;
+  const weekNames = ['W1', 'W2', 'W3', 'W4', 'W5'].filter(w => wb.Sheets[w]);
+
+  let detectedSite = '';
+  let detectedDoctor = '';
+  const allExtractedCases = [];
+  const extractedDailyOps = {};
+  const extractedRefs = [];
+  const extractedComments = {};
+  const fallbackToday = (document.getElementById('workDate') && document.getElementById('workDate').value) || new Date().toISOString().split('T')[0];
+
+  const extractBlock = (ws, sheetTag, slotTag, colOff, rowShift, blockDateISO, isSummaryBlock) => {
+    const siteVal = readSheetStr(ws, 3 + colOff, (isSummaryBlock ? 111 : 8));
+    const docVal = readSheetStr(ws, 3 + colOff, (isSummaryBlock ? 113 : 10));
+    if (siteVal && !detectedSite) detectedSite = siteVal;
+    if (docVal && !detectedDoctor) detectedDoctor = docVal;
+    const senderLabel = docVal || detectedDoctor || fname.replace(/\.xlsx?$/i, '');
+
+    // 1. Read Morbidity Matrix (55 diagnoses x 24 New/FU F/M age cells)
+    const dayCases = [];
+    for (let dIdx = 0; dIdx < DIAGNOSES.length; dIdx++) {
+      const diagObj = DIAGNOSES[dIdx];
+      const row = diagRows[dIdx] + rowShift;
+      for (let i = 0; i < 24; i++) {
+        const cnt = readSheetNum(ws, 4 + i + colOff, row);
+        if (cnt <= 0) continue;
+        const caseType = i < 12 ? 'New' : 'Follow up';
+        const ag = AGE_GROUPS[Math.floor((i % 12) / 2)];
+        const gender = (i % 2 === 0) ? 'Female' : 'Male';
+        for (let seq = 0; seq < cnt; seq++) {
+          dayCases.push({
+            uid: `${srcDevId}_${sheetTag}_${slotTag}_${blockDateISO}_d${diagObj.id}_${i}_${seq}`,
+            serial: 0,
+            date: blockDateISO,
+            time: '08:00',
+            gender,
+            ageGroup: ag,
+            caseType,
+            benType: caseType,
+            specialGroup: 'Host',
+            diagId: diagObj.id,
+            diagName: diagObj.name,
+            elderly65: false,
+            vitA: false,
+            referral: null,
+            restrictedDrugs: [],
+            deviceId: srcDevId,
+            enteredBy: senderLabel,
+            updatedAt: 1
+          });
+        }
+      }
+    }
+
+    // 2. Reconstruct New Beneficiaries vs Follow-up Beneficiaries (Row 4/5 or 107/108)
+    const benRowF = isSummaryBlock ? 107 : 4;
+    const benRowM = isSummaryBlock ? 108 : 5;
+    const newBenCols = [5, 7, 9, 11, 13, 15];
+    [['Female', benRowF], ['Male', benRowM]].forEach(([gen, rBen]) => {
+      for (let agIdx = 0; agIdx < 6; agIdx++) {
+        const nbTarget = readSheetNum(ws, newBenCols[agIdx] + colOff, rBen);
+        const matches = dayCases.filter(c => c.gender === gen && c.ageGroup === AGE_GROUPS[agIdx]);
+        if (!matches.length) continue;
+        matches.sort((a, b) => (a.caseType === 'New' ? 0 : 1) - (b.caseType === 'New' ? 0 : 1));
+        for (let mIdx = 0; mIdx < matches.length; mIdx++) {
+          matches[mIdx].benType = (mIdx < nbTarget) ? 'New' : 'Follow up';
+        }
+      }
+    });
+
+    // 3. Reconstruct Special Groups (IDPs, Migrants, Disability)
+    const specShift = isSummaryBlock ? 102 : 0;
+    [['IDPs', 81 + specShift], ['Migrants', 82 + specShift], ['Disability', 83 + specShift]].forEach(([sg, rSg]) => {
+      [
+        [26, UNDER_18_AGES, 'Female'],
+        [27, UNDER_18_AGES, 'Male'],
+        [28, OVER_18_AGES, 'Female'],
+        [29, OVER_18_AGES, 'Male']
+      ].forEach(([colSg, ageArr, gen]) => {
+        const cnt = readSheetNum(ws, colSg + colOff, rSg);
+        if (cnt <= 0) return;
+        let left = cnt;
+        for (let cIdx = 0; cIdx < dayCases.length && left > 0; cIdx++) {
+          const c = dayCases[cIdx];
+          if (c.specialGroup === 'Host' && c.gender === gen && ageArr.includes(c.ageGroup)) {
+            c.specialGroup = sg;
+            left--;
+          }
+        }
+      });
+    });
+
+    // 4. Reconstruct Elderly >65 (Row 95 daily / Row 198 weekly / Row 98 monthly)
+    const eldRow = isSummaryBlock ? 198 : (sheetTag === 'Monthly' ? 98 : 95);
+    [['Female', 17], ['Male', 19]].forEach(([gen, colE]) => {
+      const cnt = readSheetNum(ws, colE + colOff, eldRow);
+      if (cnt <= 0) return;
+      let left = cnt;
+      for (let cIdx = 0; cIdx < dayCases.length && left > 0; cIdx++) {
+        const c = dayCases[cIdx];
+        if (!c.elderly65 && c.ageGroup === '>= 50 years' && c.gender === gen) {
+          c.elderly65 = true;
+          left--;
+        }
+      }
+    });
+
+    // 5. Reconstruct Vitamin A (Row 94 daily / Row 197 weekly / Row 97 monthly)
+    const vitRow = isSummaryBlock ? 197 : (sheetTag === 'Monthly' ? 97 : 94);
+    [
+      [4, '0-6 months', 'Female'],
+      [6, '0-6 months', 'Male'],
+      [8, '7-59 months', 'Female'],
+      [10, '7-59 months', 'Male']
+    ].forEach(([colV, ag, gen]) => {
+      const cnt = readSheetNum(ws, colV + colOff, vitRow);
+      if (cnt <= 0) return;
+      let left = cnt;
+      for (let cIdx = 0; cIdx < dayCases.length && left > 0; cIdx++) {
+        const c = dayCases[cIdx];
+        if (!c.vitA && c.ageGroup === ag && c.gender === gen) {
+          c.vitA = true;
+          left--;
+        }
+      }
+    });
+
+    // 6. Reconstruct Restricted-Use Drugs (Row 87 daily/monthly / Row 189 weekly)
+    const drugRow = isSummaryBlock ? 189 : 87;
+    Object.entries(drugColsMap).forEach(([drugId, colD]) => {
+      const cnt = readSheetNum(ws, colD + colOff, drugRow);
+      if (cnt <= 0) return;
+      const elig = dayCases.filter(c => c.gender === 'Female' && !UNDER_5_AGES.includes(c.ageGroup));
+      elig.sort((a, b) => ((a.diagId === 48 || a.diagId === 49) ? 0 : 1) - ((b.diagId === 48 || b.diagId === 49) ? 0 : 1));
+      let left = cnt;
+      for (let cIdx = 0; cIdx < elig.length && left > 0; cIdx++) {
+        if (!elig[cIdx].restrictedDrugs.includes(drugId)) {
+          elig[cIdx].restrictedDrugs.push(drugId);
+          left--;
+        }
+      }
+    });
+
+    // 7. Read Referrals (Rows 81..88 daily/monthly, +102 weekly)
+    const refShift = isSummaryBlock ? 102 : 0;
+    let blockRefCount = 0;
+    REFERRAL_TYPES.forEach(rt => {
+      const rRef = refRowsMap[rt.id] + refShift;
+      const comment = readSheetStr(ws, 19 + colOff, rRef);
+      let firstCommentUsed = false;
+      for (let i = 0; i < 12; i++) {
+        const cnt = readSheetNum(ws, 4 + i + colOff, rRef);
+        if (cnt <= 0) continue;
+        const ag = AGE_GROUPS[Math.floor(i / 2)];
+        const gender = (i % 2 === 0) ? 'Female' : 'Male';
+        for (let seq = 0; seq < cnt; seq++) {
+          extractedRefs.push({
+            uid: `${srcDevId}_${sheetTag}_${slotTag}_${blockDateISO}_ref_${rt.id}_${i}_${seq}`,
+            deviceId: srcDevId,
+            enteredBy: senderLabel,
+            updatedAt: 1,
+            date: blockDateISO,
+            type: rt.id,
+            gender,
+            ageGroup: ag,
+            cash: false,
+            comment: !firstCommentUsed ? comment : ''
+          });
+          firstCommentUsed = true;
+          blockRefCount++;
+        }
+      }
+    });
+
+    // 8. Read Triage Nurse (Row 10 / Row 113) & GHO Trained (Row 95 / Row 198 / Row 98)
+    const triageRow = isSummaryBlock ? 113 : 10;
+    const tf = readSheetNum(ws, 32 + colOff, triageRow);
+    const tm = readSheetNum(ws, 33 + colOff, triageRow);
+    const gf = readSheetNum(ws, 24 + colOff, eldRow);
+    const gm = readSheetNum(ws, 26 + colOff, eldRow);
+    if (tf + tm + gf + gm > 0) {
+      if (!extractedDailyOps[blockDateISO]) {
+        extractedDailyOps[blockDateISO] = { triageF: 0, triageM: 0, ghoF: 0, ghoM: 0, byDevice: {} };
+      }
+      const curDev = extractedDailyOps[blockDateISO].byDevice[srcDevId] || {
+        name: senderLabel, triageF: 0, triageM: 0, ghoF: 0, ghoM: 0, updatedAt: 1
+      };
+      curDev.triageF += tf;
+      curDev.triageM += tm;
+      curDev.ghoF += gf;
+      curDev.ghoM += gm;
+      extractedDailyOps[blockDateISO].byDevice[srcDevId] = curDev;
+      recalcDailyOpsTotals(extractedDailyOps[blockDateISO]);
+    }
+
+    dayCases.forEach(c => allExtractedCases.push(c));
+    return { cases: dayCases.length, refs: blockRefCount, ops: tf + tm + gf + gm };
+  };
+
+  // Extract from all 5 daily tables of W1..W5 (with weekly summary fallback if daily tables are empty)
+  for (let wIdx = 0; wIdx < weekNames.length; wIdx++) {
+    const shName = weekNames[wIdx];
+    const ws = wb.Sheets[shName];
+    const day0Cell = getSheetCellObj(ws, 3, 9);
+    const day0Date = excelValueToIsoDate(day0Cell ? day0Cell.v : null, addAppDaysISO(fallbackToday, wIdx * 7));
+
+    let weekDailyTotal = 0;
+    for (let k = 0; k < 5; k++) {
+      const off = k * 36;
+      const dtCell = getSheetCellObj(ws, 3 + off, 9);
+      const slotDate = excelValueToIsoDate(dtCell ? dtCell.v : null, addAppDaysISO(day0Date, k));
+      const res = extractBlock(ws, shName, `d${k}`, off, 0, slotDate, false);
+      weekDailyTotal += res.cases + res.refs + res.ops;
+    }
+
+    // Fallback: if all 5 daily blocks in this week sheet were empty, read Weekly Summary block (rows 118..177)
+    if (weekDailyTotal === 0) {
+      const wkRangeStr = readSheetStr(ws, 3, 112);
+      const wkStartFallback = wkRangeStr ? excelValueToIsoDate(wkRangeStr.split('-')[0], day0Date) : day0Date;
+      extractBlock(ws, shName, 'wk', 0, 103, wkStartFallback, true);
+    }
+  }
+
+  // Read Monthly comments (HFMD col 31 / HFAM col 33) + fallback if all W1..W5 sheets were empty
+  if (wb.Sheets['Monthly']) {
+    const mWs = wb.Sheets['Monthly'];
+    const mSite = readSheetStr(mWs, 3, 8);
+    const mDoc = readSheetStr(mWs, 3, 10);
+    if (mSite && !detectedSite) detectedSite = mSite;
+    if (mDoc && !detectedDoctor) detectedDoctor = mDoc;
+
+    for (let dIdx = 0; dIdx < DIAGNOSES.length; dIdx++) {
+      const diagId = DIAGNOSES[dIdx].id;
+      const row = diagRows[dIdx];
+      const hfmd = readSheetStr(mWs, 31, row);
+      const hfam = readSheetStr(mWs, 33, row);
+      if (hfmd || hfam) extractedComments[diagId] = { hfmd, hfam };
+    }
+
+    if (allExtractedCases.length === 0 && extractedRefs.length === 0 && Object.keys(extractedDailyOps).length === 0) {
+      const mDateCell = getSheetCellObj(mWs, 3, 9);
+      const mDate = excelValueToIsoDate(mDateCell ? mDateCell.v : null, fallbackToday);
+      extractBlock(mWs, 'Monthly', 'm', 0, 0, mDate, false);
+    }
+  }
+
+  const finalSender = detectedDoctor || detectedSite || fname.replace(/\.xlsx?$/i, '');
+  const payload = {
+    schemaVersion: 3,
+    importedFromExcel: true,
+    sender: { deviceId: srcDevId, name: finalSender },
+    facility: detectedSite ? { shortName: detectedSite, doctor: detectedDoctor || facility.doctor } : undefined,
+    allCases: allExtractedCases,
+    dailyOps: extractedDailyOps,
+    standaloneRefs: extractedRefs,
+    diagComments: extractedComments
+  };
+
+  if (
+    allExtractedCases.length === 0 &&
+    extractedRefs.length === 0 &&
+    Object.keys(extractedDailyOps).length === 0 &&
+    Object.keys(extractedComments).length === 0
+  ) {
+    return { name: fname, error: 'ملف الإكسل الرسمي (ECHO) فارغ ولا يحتوي على أي حالات أو بيانات مسجلة للدمج' };
+  }
+  return { name: fname, parsed: payload };
+}
+
 async function readSingleRestoreFile(file) {
   const fname = (file && file.name) ? file.name : 'ملف_غير_مسمى';
   try {
@@ -2234,24 +2782,40 @@ async function readSingleRestoreFile(file) {
     // فحص البايتات الأولى لمعرفة نوع الملف الحقيقي حتى لو غيّر أندرويد أو واتساب الامتداد
     const isZipMagic = bytes && bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4B && bytes[2] === 0x03 && bytes[3] === 0x04;
     const isOleMagic = bytes && bytes.length >= 4 && bytes[0] === 0xD0 && bytes[1] === 0xCF && bytes[2] === 0x11 && bytes[3] === 0xE0;
-    const looksExcelByName = /\.(xlsx|xls|csv)$/i.test(fname);
+    const looksExcelByName = /\.(xlsx|xls|xlsm|csv)$/i.test(fname);
 
-    // 1. ملفات Excel حقيقية (XLSX / XLS)
-    if (isZipMagic || isOleMagic || /\.(xlsx|xls)$/i.test(fname)) {
+    // 1. ملفات Excel حقيقية (XLSX / XLS / XLSM)
+    if (isZipMagic || isOleMagic || /\.(xlsx|xls|xlsm)$/i.test(fname)) {
       if (typeof XLSX === 'undefined') {
         return { name: fname, error: 'مكتبة قراءة Excel غير محمّلة' };
       }
+      if (!bytes || !bytes.length) {
+        return { name: fname, error: 'تعذر قراءة بيانات ملف الإكسل من الجهاز' };
+      }
       const wb = XLSX.read(bytes, { type: 'array' });
       const sheetNames = wb.SheetNames || [];
-      // التحقق مما إذا كان المستخدم اختار ملف تقرير ECHO الرسمي المجمّع بدلاً من ملف النسخة الاحتياطية JSON
-      if (sheetNames.includes('W1') && sheetNames.includes('Monthly')) {
-        return { name: fname, error: 'هذا ملف تقرير ECHO المجمّع (وليس ملف نسخة احتياطية). للدمج الجماعي استخدم ملفات (.json) المُصدّرة من زر «إرسال / حفظ ملف الفريق».' };
+      if (!sheetNames.length) {
+        return { name: fname, error: 'ملف الإكسل لا يحتوي على أي أوراق عمل' };
       }
-      const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetNames[0]]);
-      if (!rows || !rows.length) {
-        return { name: fname, error: 'ملف الإكسل فارغ أو لا يحتوي على صفوف حالات' };
+
+      // أ) استيراد ودمج مباشر لملفات تقارير ECHO 23028 الرسمية (W1..W5 + Monthly)
+      if (isOfficialEchoWorkbook(wb)) {
+        const echoRes = parseOfficialEchoExcelWorkbook(wb, fname, bytes);
+        if (echoRes && !echoRes.error) echoRes.sourceType = 'excel';
+        return echoRes;
       }
-      return { name: fname, parsed: rows };
+
+      // ب) استيراد ملفات Excel الجدولية العادية (صف لكل حالة بالعربية أو الإنجليزية)
+      for (let s = 0; s < sheetNames.length; s++) {
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetNames[s]]);
+        if (rows && rows.length) {
+          const validPreview = rows.map((r, i) => normalizeRecord(r, i)).filter(Boolean);
+          if (validPreview.length > 0) {
+            return { name: fname, parsed: rows, sourceType: 'excel' };
+          }
+        }
+      }
+      return { name: fname, error: 'لم يتم العثور على صفوف حالات متوافقة داخل ملف الإكسل (تأكد أنه تقرير ECHO الرسمي أو جدول يحتوي على أعمدة التشخيص والعمر والجنس)' };
     }
 
     // 2. قراءة كنص ومحاولة تحليل JSON أولاً (يعمل حتى لو كان الملف بدون امتداد أو بامتداد .txt / .bin / .json)
@@ -2267,17 +2831,17 @@ async function readSingleRestoreFile(file) {
       if (!isRecognizedBackupObject(parsed)) {
         return { name: fname, error: 'ملف JSON لا يحتوي على بنية بيانات تطبيق Morbidity Pro' };
       }
-      return { name: fname, parsed };
+      return { name: fname, parsed, sourceType: 'json' };
     } catch (jsonErr) {
       // 3. محاولة أخيرة كـ CSV إذا كان امتداده .csv
-      if (looksExcelByName && typeof XLSX !== 'undefined' && bytes) {
+      if (looksExcelByName && typeof XLSX !== 'undefined' && bytes && bytes.length) {
         try {
           const wb = XLSX.read(bytes, { type: 'array' });
           const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
-          if (rows && rows.length) return { name: fname, parsed: rows };
+          if (rows && rows.length) return { name: fname, parsed: rows, sourceType: 'excel' };
         } catch (eCsv) {}
       }
-      return { name: fname, error: jsonErr.message || 'صيغة الملف غير مدعومة (تأكد أنه ملف .json من التطبيق)' };
+      return { name: fname, error: jsonErr.message || 'صيغة الملف غير مدعومة (استخدم ملفات .xlsx أو .json من التطبيق)' };
     }
   } catch (err) {
     return { name: fname, error: (err && err.message) ? err.message : 'تعذر قراءة الملف من الهاتف' };
@@ -2316,6 +2880,547 @@ function renderMergeReportUI(resultsList, errorList, mode) {
   setTimeout(() => { try { box.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {} }, 80);
 }
 
+// -------------------- نظام التراجع الفوري (Auto-Undo) --------------------
+function saveUndoSnapshotToIDB(snapshotStr) {
+  try {
+    const req = indexedDB.open('ECHO23028_DB', 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore('store');
+    req.onsuccess = e => {
+      try {
+        const tx = e.target.result.transaction('store', 'readwrite');
+        tx.objectStore('store').put(snapshotStr, 'last_undo_snapshot');
+      } catch (eTx) {}
+    };
+  } catch (e) {}
+}
+
+function clearUndoSnapshotFromIDB() {
+  try {
+    const req = indexedDB.open('ECHO23028_DB', 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore('store');
+    req.onsuccess = e => {
+      try {
+        const tx = e.target.result.transaction('store', 'readwrite');
+        tx.objectStore('store').delete('last_undo_snapshot');
+      } catch (eTx) {}
+    };
+  } catch (e) {}
+}
+
+function loadUndoSnapshotFromIDB() {
+  try {
+    const req = indexedDB.open('ECHO23028_DB', 1);
+    req.onupgradeneeded = e => e.target.result.createObjectStore('store');
+    req.onsuccess = e => {
+      try {
+        const tx = e.target.result.transaction('store', 'readonly');
+        const g = tx.objectStore('store').get('last_undo_snapshot');
+        g.onsuccess = () => {
+          if (g.result && typeof g.result === 'string') {
+            try {
+              const parsed = JSON.parse(g.result);
+              if (parsed && parsed.meta && parsed.state) {
+                lastUndoSnapshotStr = g.result;
+                lastUndoMeta = parsed.meta;
+                updateUndoBannersUI();
+              }
+            } catch (eP) {}
+          }
+        };
+      } catch (eTx) {}
+    };
+  } catch (e) {}
+}
+
+function captureUndoSnapshot(actionLabel) {
+  const meta = {
+    label: String(actionLabel || 'آخر عملية'),
+    at: new Date().toISOString()
+  };
+  const payload = {
+    meta,
+    state: {
+      allCases,
+      dailyOps,
+      standaloneRefs,
+      diagComments,
+      facility,
+      reportingCycles,
+      mergeBatches
+    }
+  };
+  try {
+    lastUndoSnapshotStr = JSON.stringify(payload);
+    lastUndoMeta = meta;
+    saveUndoSnapshotToIDB(lastUndoSnapshotStr);
+    updateUndoBannersUI();
+  } catch (e) {}
+}
+
+function updateUndoBannersUI() {
+  const gBar = document.getElementById('globalUndoBar');
+  const gTxt = document.getElementById('globalUndoText');
+  const bBar = document.getElementById('autoUndoBanner');
+  const bLbl = document.getElementById('autoUndoLabel');
+  const bTime = document.getElementById('autoUndoTime');
+
+  const hasUndo = Boolean(lastUndoMeta && lastUndoMeta.label);
+  if (gBar) gBar.classList.toggle('hidden', !hasUndo);
+  if (bBar) bBar.classList.toggle('hidden', !hasUndo);
+
+  if (hasUndo) {
+    const timeStr = formatArabicDateTimeShort(lastUndoMeta.at);
+    if (gTxt) gTxt.textContent = `↩️ متاح تراجع: ${lastUndoMeta.label} (${timeStr})`;
+    if (bLbl) bLbl.textContent = `↩️ آخر عملية: ${lastUndoMeta.label}`;
+    if (bTime) bTime.textContent = `🕒 ${timeStr} — اضغط «تراجع فوري» لاستعادة الوضع السابق بالكامل.`;
+  }
+}
+
+function performAutoUndo() {
+  if (!lastUndoSnapshotStr || !lastUndoMeta) {
+    return showToast('لا توجد عملية سابقة للتراجع عنها');
+  }
+  const msg = `↩️ هل تريد التراجع عن آخر عملية؟\n\n«${lastUndoMeta.label}»\n\nسيتم استعادة البيانات كما كانت قبلها تماماً.`;
+  if (!confirm(msg)) return;
+
+  try {
+    const parsed = JSON.parse(lastUndoSnapshotStr);
+    const st = parsed && parsed.state;
+    if (!st) throw new Error('اللقطة الاحتياطية غير مكتملة');
+
+    allCases = Array.isArray(st.allCases) ? st.allCases : [];
+    dailyOps = (st.dailyOps && typeof st.dailyOps === 'object') ? st.dailyOps : {};
+    standaloneRefs = Array.isArray(st.standaloneRefs) ? st.standaloneRefs : [];
+    diagComments = (st.diagComments && typeof st.diagComments === 'object') ? st.diagComments : {};
+    if (st.facility && typeof st.facility === 'object') facility = st.facility;
+    reportingCycles = (st.reportingCycles && typeof st.reportingCycles === 'object') ? st.reportingCycles : {};
+    mergeBatches = Array.isArray(st.mergeBatches) ? st.mergeBatches : [];
+
+    lastUndoSnapshotStr = '';
+    lastUndoMeta = null;
+    clearUndoSnapshotFromIDB();
+
+    recalculateDailySerials();
+    saveAllState();
+    syncFacilityUI();
+    refreshAllViews();
+    renderQuickPicks();
+    updateUndoBannersUI();
+
+    ['batchPreviewModal', 'batchEditModal', 'replaceColleagueModal'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.classList.add('hidden');
+    });
+    if (!document.getElementById('backupModal').classList.contains('hidden')) {
+      document.getElementById('modalTotalCases').textContent = allCases.length;
+      updateBackupScopePreview();
+      populateBatchCycleFilter(false);
+      renderMergedBatchesUI();
+    }
+    showToast('↩️ تم التراجع واستعادة البيانات السابقة بنجاح');
+  } catch (err) {
+    showToast('⚠️ تعذر التراجع: ' + (err.message || err));
+  }
+}
+
+function dismissUndoBanner() {
+  lastUndoSnapshotStr = '';
+  lastUndoMeta = null;
+  clearUndoSnapshotFromIDB();
+  updateUndoBannersUI();
+}
+
+// -------------------- حساب الإحصائيات الحية للنسخة المدمجة --------------------
+function getBatchLiveData(batch) {
+  const bid = batch.id;
+  const cases = allCases.filter(c => c.batchId === bid);
+  const refs = standaloneRefs.filter(r => r.batchId === bid);
+  const opsDays = [];
+  if (batch.opsContrib && typeof batch.opsContrib === 'object') {
+    Object.entries(batch.opsContrib).forEach(([dt, devs]) => {
+      const entry = dailyOps[dt];
+      if (!entry || !entry.byDevice) return;
+      Object.keys(devs || {}).forEach(dev => {
+        const dv = entry.byDevice[dev];
+        if (dv && dv.batchId === bid) {
+          opsDays.push({ date: dt, dev, name: dv.name, triageF: dv.triageF, triageM: dv.triageM, ghoF: dv.ghoF, ghoM: dv.ghoM });
+        }
+      });
+    });
+  }
+  const dateSet = new Set();
+  cases.forEach(c => { if (c.date) dateSet.add(c.date); });
+  refs.forEach(r => { if (r.date) dateSet.add(r.date); });
+  opsDays.forEach(o => { if (o.date) dateSet.add(o.date); });
+  const liveDates = Array.from(dateSet).sort();
+  const cycleSet = new Set();
+  liveDates.forEach(dt => cycleSet.add(getAppReportingMonthForDate(dt)));
+  if (!cycleSet.size && Array.isArray(batch.cycles)) {
+    batch.cycles.forEach(cy => { if (cy) cycleSet.add(cy); });
+  }
+  return {
+    cases,
+    refs,
+    opsDays,
+    liveDates,
+    dateMin: liveDates[0] || batch.dateMin || '',
+    dateMax: liveDates[liveDates.length - 1] || batch.dateMax || '',
+    cycles: Array.from(cycleSet).sort()
+  };
+}
+
+function getLegacyDeviceGroups(cycleFilter) {
+  const myDev = getOrCreateDeviceId();
+  const groups = {};
+  const ensure = (dev, name) => {
+    const k = dev || 'UNKNOWN';
+    if (!groups[k]) {
+      groups[k] = { deviceId: k, senderName: name || k, cases: [], refs: [], opsDays: [], dateSet: new Set() };
+    }
+    if (name && (!groups[k].senderName || groups[k].senderName === k)) groups[k].senderName = name;
+    return groups[k];
+  };
+
+  allCases.forEach(c => {
+    if (c.batchId || !c.deviceId || c.deviceId === myDev) return;
+    if (cycleFilter !== 'all' && getAppReportingMonthForDate(c.date) !== cycleFilter) return;
+    const g = ensure(c.deviceId, c.enteredBy);
+    g.cases.push(c);
+    g.dateSet.add(c.date);
+  });
+  standaloneRefs.forEach(r => {
+    if (r.batchId || !r.deviceId || r.deviceId === myDev) return;
+    if (cycleFilter !== 'all' && getAppReportingMonthForDate(r.date) !== cycleFilter) return;
+    const g = ensure(r.deviceId, r.enteredBy);
+    g.refs.push(r);
+    g.dateSet.add(r.date);
+  });
+  Object.entries(dailyOps).forEach(([dt, entry]) => {
+    if (cycleFilter !== 'all' && getAppReportingMonthForDate(dt) !== cycleFilter) return;
+    if (!entry || !entry.byDevice) return;
+    Object.entries(entry.byDevice).forEach(([dev, v]) => {
+      if (!v || v.batchId || dev === myDev) return;
+      const tot = (Number(v.triageF) || 0) + (Number(v.triageM) || 0) + (Number(v.ghoF) || 0) + (Number(v.ghoM) || 0);
+      if (tot <= 0) return;
+      const g = ensure(dev, v.name);
+      g.opsDays.push({ date: dt, dev, name: v.name, triageF: v.triageF, triageM: v.triageM, ghoF: v.ghoF, ghoM: v.ghoM });
+      g.dateSet.add(dt);
+    });
+  });
+
+  return Object.values(groups).map(g => {
+    const dates = Array.from(g.dateSet).sort();
+    return {
+      ...g,
+      liveDates: dates,
+      dateMin: dates[0] || '',
+      dateMax: dates[dates.length - 1] || ''
+    };
+  }).sort((a, b) => (b.dateMax || '').localeCompare(a.dateMax || ''));
+}
+
+// -------------------- كشف تعارض واستبدال نسخة الزميل السابقة --------------------
+function findColleagueConflicts(sourcesArray) {
+  const conflicts = [];
+  const existingBatches = Array.isArray(mergeBatches) ? mergeBatches : [];
+  if (!existingBatches.length) return conflicts;
+
+  sourcesArray.forEach((src, srcIndex) => {
+    const parsed = src.parsed || {};
+    const srcDevId = (parsed && parsed.sender && parsed.sender.deviceId) || '';
+    const srcSenderRaw = (parsed && parsed.sender && parsed.sender.name) || (parsed && parsed.facility && parsed.facility.doctor) || '';
+    const srcSenderKey = normalizeSenderKey(srcSenderRaw);
+    const srcStem = normalizeFileStem(src.name);
+    const srcDates = collectDatesFromParsedSource(parsed);
+    if (!srcDates.size) return;
+
+    const rawCasesArr = Array.isArray(parsed)
+      ? parsed
+      : (Array.isArray(parsed.allCases) ? parsed.allCases
+        : Array.isArray(parsed.cases) ? parsed.cases
+        : Array.isArray(parsed.records) ? parsed.records
+        : Array.isArray(parsed.data) ? parsed.data : []);
+
+    existingBatches.forEach(batch => {
+      const live = getBatchLiveData(batch);
+      if (live.cases.length === 0 && live.refs.length === 0 && live.opsDays.length === 0) return;
+
+      // تجاهل إذا كان نفس ملف الإكسل حرفياً (نفس البصمة الرقمية XLS_<hash>) — يتولاه منع التكرار العادي
+      if (srcDevId && srcDevId.startsWith('XLS_') && srcDevId === batch.senderDeviceId) return;
+
+      const overlapDates = live.liveDates.filter(dt => srcDates.has(dt));
+      if (!overlapDates.length) return;
+
+      const sameDev = Boolean(srcDevId && batch.senderDeviceId && srcDevId === batch.senderDeviceId);
+      const batchSenderKey = normalizeSenderKey(batch.senderName);
+      const sameSender = Boolean(srcSenderKey && batchSenderKey && srcSenderKey === batchSenderKey);
+      const sameStem = Boolean(srcStem && batch.fileName && srcStem === normalizeFileStem(batch.fileName) && srcStem.length >= 4);
+
+      if (sameDev || sameSender || sameStem) {
+        const isFullBatch = live.liveDates.every(dt => srcDates.has(dt));
+        conflicts.push({
+          batchId: batch.id,
+          batchFileName: batch.fileName,
+          batchSenderName: batch.senderName,
+          batchMergedAt: batch.mergedAt,
+          existingLiveCount: live.cases.length,
+          existingRefsCount: live.refs.length,
+          existingDates: live.liveDates,
+          srcIndex,
+          srcName: src.name,
+          srcSender: srcSenderRaw || batch.senderName,
+          incomingCaseCount: rawCasesArr.length,
+          overlapDates,
+          isFullBatch
+        });
+      }
+    });
+  });
+
+  return conflicts;
+}
+
+function removeMergedBatchCore(batchId) {
+  const bIdx = mergeBatches.findIndex(b => b.id === batchId);
+  const batch = bIdx !== -1 ? mergeBatches[bIdx] : null;
+  const removed = { cases: 0, refs: 0, ops: 0 };
+
+  const beforeC = allCases.length;
+  allCases = allCases.filter(c => c.batchId !== batchId);
+  removed.cases = beforeC - allCases.length;
+
+  const beforeR = standaloneRefs.length;
+  standaloneRefs = standaloneRefs.filter(r => r.batchId !== batchId);
+  removed.refs = beforeR - standaloneRefs.length;
+
+  if (batch) {
+    if (Array.isArray(batch.updatedCaseBackups) && batch.updatedCaseBackups.length) {
+      batch.updatedCaseBackups.forEach(bk => {
+        const idx = allCases.findIndex(c => c.uid === bk.uid);
+        if (idx !== -1 && allCases[idx]._lastUpdateBatchId === batchId) {
+          allCases[idx] = bk.prev;
+        }
+      });
+    }
+
+    if (batch.opsContrib && typeof batch.opsContrib === 'object') {
+      Object.entries(batch.opsContrib).forEach(([dt, devs]) => {
+        const entry = dailyOps[dt];
+        if (!entry || !entry.byDevice) return;
+        let touched = false;
+        Object.entries(devs || {}).forEach(([dev, info]) => {
+          const cur = entry.byDevice[dev];
+          if (cur && cur.batchId === batchId) {
+            if (info && info.prev) entry.byDevice[dev] = info.prev;
+            else delete entry.byDevice[dev];
+            touched = true;
+            removed.ops++;
+          }
+        });
+        if (touched) {
+          recalcDailyOpsTotals(entry);
+          if (Object.keys(entry.byDevice).length === 0 && (entry.triageF + entry.triageM + entry.ghoF + entry.ghoM === 0)) {
+            delete dailyOps[dt];
+          }
+        }
+      });
+    }
+
+    if (batch.commentChanges && typeof batch.commentChanges === 'object') {
+      Object.entries(batch.commentChanges).forEach(([diagId, ch]) => {
+        const cur = diagComments[diagId];
+        if (!cur) return;
+        let hfmd = cur.hfmd || '';
+        let hfam = cur.hfam || '';
+        if (hfmd === ch.newHfmd) hfmd = ch.prevHfmd || '';
+        if (hfam === ch.newHfam) hfam = ch.prevHfam || '';
+        if (!hfmd && !hfam) delete diagComments[diagId];
+        else diagComments[diagId] = { hfmd, hfam };
+      });
+    }
+    if (bIdx !== -1) mergeBatches.splice(bIdx, 1);
+  }
+  return removed;
+}
+
+function removeDatesFromBatchCore(batchId, dateList) {
+  const targetSet = new Set(dateList || []);
+  const batch = mergeBatches.find(b => b.id === batchId);
+  if (!batch || !targetSet.size) return { cases: 0, refs: 0, ops: 0 };
+
+  const removed = { cases: 0, refs: 0, ops: 0 };
+  const beforeC = allCases.length;
+  allCases = allCases.filter(c => !(c.batchId === batchId && targetSet.has(c.date)));
+  removed.cases = beforeC - allCases.length;
+
+  const beforeR = standaloneRefs.length;
+  standaloneRefs = standaloneRefs.filter(r => !(r.batchId === batchId && targetSet.has(r.date)));
+  removed.refs = beforeR - standaloneRefs.length;
+
+  if (batch.opsContrib && typeof batch.opsContrib === 'object') {
+    targetSet.forEach(dt => {
+      const devs = batch.opsContrib[dt];
+      const entry = dailyOps[dt];
+      if (!devs || !entry || !entry.byDevice) return;
+      let touched = false;
+      Object.entries(devs).forEach(([dev, info]) => {
+        const cur = entry.byDevice[dev];
+        if (cur && cur.batchId === batchId) {
+          if (info && info.prev) entry.byDevice[dev] = info.prev;
+          else delete entry.byDevice[dev];
+          touched = true;
+          removed.ops++;
+        }
+      });
+      delete batch.opsContrib[dt];
+      if (touched) {
+        recalcDailyOpsTotals(entry);
+        if (Object.keys(entry.byDevice).length === 0 && (entry.triageF + entry.triageM + entry.ghoF + entry.ghoM === 0)) {
+          delete dailyOps[dt];
+        }
+      }
+    });
+  }
+
+  const live = getBatchLiveData(batch);
+  if (live.cases.length === 0 && live.refs.length === 0 && live.opsDays.length === 0) {
+    mergeBatches = mergeBatches.filter(b => b.id !== batchId);
+  } else {
+    batch.dateMin = live.dateMin;
+    batch.dateMax = live.dateMax;
+    batch.cycles = live.cycles;
+  }
+  return removed;
+}
+
+function openReplaceColleagueModal(conflicts) {
+  const listEl = document.getElementById('replaceConflictList');
+  if (listEl) {
+    listEl.innerHTML = conflicts.map(c => {
+      const oldSpan = c.existingDates.length === 1
+        ? fmtShortDate(c.existingDates[0])
+        : `${fmtShortDate(c.existingDates[0])} → ${fmtShortDate(c.existingDates[c.existingDates.length - 1])}`;
+      const ovSpan = c.overlapDates.map(fmtShortDate).join('، ');
+      const scopeMsg = c.isFullBatch
+        ? 'سيتم استبدال النسخة السابقة بالكامل بالنسخة الجديدة.'
+        : `النسخة السابقة تحتوي أياماً أخرى؛ سيتم استبدال التواريخ المتداخلة فقط (${ovSpan}) والإبقاء على بقية الأيام.`;
+      return `<div class="conflict-pair-card">
+        <div class="conflict-old">🗑️ السابقة: ${escapeHtmlAttr(c.batchFileName)} (${escapeHtmlAttr(c.batchSenderName)}) — ${c.existingLiveCount} حالة | ${oldSpan}</div>
+        <div class="conflict-new">🆕 الجديدة: ${escapeHtmlAttr(c.srcName)} (${escapeHtmlAttr(c.srcSender)}) — ${c.incomingCaseCount} حالة</div>
+        <div class="conflict-scope-note">ℹ️ ${scopeMsg}</div>
+      </div>`;
+    }).join('');
+  }
+  openModal('replaceColleagueModal');
+}
+
+function confirmReplaceColleagueAction(strategy) {
+  closeModal('replaceColleagueModal');
+  const ctx = pendingMergeContext;
+  pendingMergeContext = null;
+  if (!ctx || strategy === 'cancel') {
+    showToast('تم إلغاء عملية الاستيراد');
+    return;
+  }
+  if (strategy === 'replace') {
+    executeMergeWithOptions(ctx.sourcesArray, ctx.errorList, {
+      mode: ctx.mode,
+      keepFacility: ctx.keepFacility,
+      replaceConflicts: ctx.conflicts
+    });
+  } else {
+    executeMergeWithOptions(ctx.sourcesArray, ctx.errorList, {
+      mode: ctx.mode,
+      keepFacility: ctx.keepFacility,
+      replaceConflicts: []
+    });
+  }
+}
+
+function executeMergeWithOptions(sourcesArray, errorList, opts) {
+  const mode = (opts && opts.mode) || 'merge';
+  const keepFacility = opts && opts.keepFacility !== undefined ? opts.keepFacility : true;
+  const replaceConflicts = (opts && Array.isArray(opts.replaceConflicts)) ? opts.replaceConflicts : [];
+
+  const undoLabel = mode === 'replace'
+    ? 'استبدال كامل للبيانات'
+    : (replaceConflicts.length > 0
+      ? `استبدال نسخة الزميل ودمج ${sourcesArray.length} ملف`
+      : `دمج ${sourcesArray.length} ملف (${sourcesArray[0].name.slice(0, 22)})`);
+  captureUndoSnapshot(undoLabel);
+
+  const replacedBatchesCount = new Set();
+  if (mode === 'replace') {
+    allCases = [];
+    dailyOps = {};
+    standaloneRefs = [];
+    diagComments = {};
+    mergeBatches = [];
+  } else if (replaceConflicts.length > 0) {
+    const planByBatch = {};
+    replaceConflicts.forEach(c => {
+      if (!planByBatch[c.batchId]) {
+        planByBatch[c.batchId] = { full: false, dates: new Set() };
+      }
+      if (c.isFullBatch) planByBatch[c.batchId].full = true;
+      c.overlapDates.forEach(dt => planByBatch[c.batchId].dates.add(dt));
+    });
+    Object.entries(planByBatch).forEach(([bid, plan]) => {
+      if (plan.full) removeMergedBatchCore(bid);
+      else removeDatesFromBatchCore(bid, Array.from(plan.dates));
+      replacedBatchesCount.add(bid);
+    });
+  }
+
+  const restoreExactBatches = (
+    mode === 'replace' &&
+    sourcesArray.length === 1 &&
+    sourcesArray[0].parsed &&
+    !Array.isArray(sourcesArray[0].parsed) &&
+    Array.isArray(sourcesArray[0].parsed.mergeBatches) &&
+    sourcesArray[0].parsed.mergeBatches.length > 0
+  );
+
+  const results = [];
+  sourcesArray.forEach(src => {
+    const { stats, batchEntry } = mergeSingleSourceIntoState(
+      src.parsed,
+      src.name,
+      mode,
+      keepFacility,
+      {
+        sourceType: src.sourceType,
+        preserveExistingBatchIds: restoreExactBatches,
+        skipBatchCreate: restoreExactBatches
+      }
+    );
+    results.push(stats);
+    if (batchEntry) mergeBatches.unshift(batchEntry);
+  });
+
+  if (restoreExactBatches) {
+    mergeBatches = sourcesArray[0].parsed.mergeBatches.slice();
+  }
+
+  allCases.sort((a, b) => (a.date + ' ' + a.time).localeCompare(b.date + ' ' + b.time));
+  recalculateDailySerials();
+  saveAllState();
+  refreshAllViews();
+  renderQuickPicks();
+
+  document.getElementById('modalTotalCases').textContent = allCases.length;
+  updateBackupScopePreview();
+  populateBatchCycleFilter(false);
+  renderMergedBatchesUI();
+  updateUndoBannersUI();
+  renderMergeReportUI(results, errorList || [], mode);
+
+  const totAdded = results.reduce((a, r) => a + r.casesAdded, 0);
+  const totOps = results.reduce((a, r) => a + r.opsDaysMerged, 0);
+  const repNote = replacedBatchesCount.size ? ` (مع استبدال ${replacedBatchesCount.size} نسخة سابقة)` : '';
+  showToast(`✅ تم دمج ${results.length} ملف بنجاح${repNote} (+${totAdded} حالة${totOps ? ` | ${totOps} يوم فرز` : ''} | الإجمالي: ${allCases.length})`);
+}
+
 function applyBatchRestoredSources(sourcesArray, errorList) {
   const errs = errorList || [];
   const mode = document.querySelector('input[name="restoreMode"]:checked').value;
@@ -2327,29 +3432,21 @@ function applyBatchRestoredSources(sourcesArray, errorList) {
     return;
   }
 
-  if (mode === 'replace') {
-    allCases = [];
-    dailyOps = {};
-    standaloneRefs = [];
-    diagComments = {};
+  if (mode === 'merge') {
+    const conflicts = findColleagueConflicts(sourcesArray);
+    if (conflicts.length > 0) {
+      const autoReplace = document.getElementById('chkAutoReplaceSameSender') && document.getElementById('chkAutoReplaceSameSender').checked;
+      if (autoReplace) {
+        executeMergeWithOptions(sourcesArray, errs, { mode, keepFacility, replaceConflicts: conflicts });
+        return;
+      }
+      pendingMergeContext = { sourcesArray, errorList: errs, mode, keepFacility, conflicts };
+      openReplaceColleagueModal(conflicts);
+      return;
+    }
   }
 
-  const results = sourcesArray.map(src => mergeSingleSourceIntoState(src.parsed, src.name, mode, keepFacility));
-
-  // ترتيب الحالات زمنياً وإعادة ترقيم التسلسل اليومي
-  allCases.sort((a, b) => (a.date + ' ' + a.time).localeCompare(b.date + ' ' + b.time));
-  recalculateDailySerials();
-  saveAllState();
-  refreshAllViews();
-  renderQuickPicks();
-
-  document.getElementById('modalTotalCases').textContent = allCases.length;
-  updateBackupScopePreview();
-  renderMergeReportUI(results, errs, mode);
-
-  const totAdded = results.reduce((a, r) => a + r.casesAdded, 0);
-  const totOps = results.reduce((a, r) => a + r.opsDaysMerged, 0);
-  showToast(`✅ تم دمج ${results.length} ملف بنجاح (+${totAdded} حالة${totOps ? ` | ${totOps} يوم فرز` : ''} | الإجمالي: ${allCases.length})`);
+  executeMergeWithOptions(sourcesArray, errs, { mode, keepFacility, replaceConflicts: [] });
 }
 
 async function handleUniversalRestore(e) {
@@ -2368,10 +3465,644 @@ function restoreFromText() {
     if (!isRecognizedBackupObject(parsed)) {
       return showToast('⚠️ النص الملصق لا يحتوي على بيانات صالحة للتطبيق');
     }
-    applyBatchRestoredSources([{ name: 'نص ملصق من الحافظة', parsed }], []);
+    applyBatchRestoredSources([{ name: 'نص ملصق من الحافظة', parsed, sourceType: 'text' }], []);
   } catch (err) {
     showToast('⚠️ ' + (err.message || 'النص الملصق غير صالح (تأكد من نسخ كود JSON كاملاً)'));
   }
+}
+
+// -------------------- واجهة سجل النسخ المدمجة لكل دورة --------------------
+function populateBatchCycleFilter(preferCurrent) {
+  const sel = document.getElementById('batchCycleFilter');
+  if (!sel) return;
+  const prevVal = sel.value || 'all';
+  const curCycle = (document.getElementById('reportMonthPicker') && document.getElementById('reportMonthPicker').value)
+    || getAppReportingMonthForDate((document.getElementById('workDate') && document.getElementById('workDate').value) || '');
+
+  const cycleSet = new Set();
+  if (curCycle) cycleSet.add(curCycle);
+  mergeBatches.forEach(b => {
+    const live = getBatchLiveData(b);
+    live.cycles.forEach(cy => { if (cy) cycleSet.add(cy); });
+  });
+  const myDev = getOrCreateDeviceId();
+  allCases.forEach(c => {
+    if (!c.batchId && c.deviceId && c.deviceId !== myDev) {
+      cycleSet.add(getAppReportingMonthForDate(c.date));
+    }
+  });
+
+  const sortedCycles = Array.from(cycleSet).sort().reverse();
+  sel.innerHTML = `<option value="all">كل الدورات (${mergeBatches.length})</option>` +
+    sortedCycles.map(cy => `<option value="${escapeHtmlAttr(cy)}">دورة ${escapeHtmlAttr(cy)}</option>`).join('');
+
+  if (preferCurrent && curCycle) {
+    const hasInCur = mergeBatches.some(b => getBatchLiveData(b).cycles.includes(curCycle)) || getLegacyDeviceGroups(curCycle).length > 0;
+    sel.value = hasInCur ? curCycle : 'all';
+  } else if (prevVal === 'all' || cycleSet.has(prevVal)) {
+    sel.value = prevVal;
+  } else {
+    sel.value = 'all';
+  }
+}
+
+function renderMergedBatchesUI() {
+  const listEl = document.getElementById('mergedBatchesList');
+  const countEl = document.getElementById('mergedBatchesCountBadge');
+  const filterEl = document.getElementById('batchCycleFilter');
+  const legacyWrap = document.getElementById('legacyDevicesSection');
+  const legacyList = document.getElementById('legacyDevicesList');
+  if (!listEl) return;
+
+  const cycleFilter = filterEl ? filterEl.value : 'all';
+  const filtered = mergeBatches
+    .map(b => ({ batch: b, live: getBatchLiveData(b) }))
+    .filter(({ live }) => cycleFilter === 'all' || live.cycles.includes(cycleFilter))
+    .sort((a, b) => String(b.batch.mergedAt || '').localeCompare(String(a.batch.mergedAt || '')));
+
+  if (countEl) countEl.textContent = filtered.length;
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="font-size:12px;color:#64748b;padding:8px;text-align:center;">
+      ${cycleFilter === 'all' ? 'لا توجد نسخ مدمجة مسجلة بعد — عند دمج أي ملف (JSON / Excel / نص) سيظهر هنا تلقائياً مع خيارات المعاينة والتعديل والحذف.' : `لا توجد نسخ مدمجة مسجلة ضمن دورة ${escapeHtmlAttr(cycleFilter)}.`}
+    </div>`;
+  } else {
+    listEl.innerHTML = filtered.map(({ batch, live }) => {
+      const typeLabel = batch.sourceType === 'excel' ? '📊 Excel' : (batch.sourceType === 'text' ? '📝 نص' : '📄 JSON');
+      const cardCls = batch.sourceType === 'excel' ? 'batch-excel' : (batch.sourceType === 'text' ? 'batch-text' : '');
+      const isEmpty = live.cases.length === 0 && live.refs.length === 0 && live.opsDays.length === 0;
+      const dateSpan = live.dateMin
+        ? (live.dateMin === live.dateMax ? fmtShortDate(live.dateMin) : `${fmtShortDate(live.dateMin)} → ${fmtShortDate(live.dateMax)}`)
+        : '—';
+      const multiCycleBadge = live.cycles.length > 1
+        ? `<span class="batch-pill batch-pill-warn">⚠️ عدة دورات: ${escapeHtmlAttr(live.cycles.join('، '))}</span>`
+        : (live.cycles.length === 1 ? `<span class="batch-pill batch-pill-teal">🗓️ ${escapeHtmlAttr(live.cycles[0])}</span>` : '');
+
+      return `<div class="batch-card ${cardCls} ${isEmpty ? 'batch-empty' : ''}">
+        <div class="batch-card-head">
+          <div class="batch-file-title">
+            <span class="batch-type-tag">${typeLabel}</span>
+            ${escapeHtmlAttr(batch.fileName)}
+          </div>
+          <span class="member-tag">👤 ${escapeHtmlAttr(batch.senderName || 'غير محدد')}</span>
+        </div>
+        <div class="batch-meta-pills">
+          <span class="batch-pill">🕒 دُمج: ${escapeHtmlAttr(formatArabicDateTimeShort(batch.mergedAt))}</span>
+          <span class="batch-pill">📅 التواريخ: ${escapeHtmlAttr(dateSpan)}</span>
+          <span class="batch-pill batch-pill-teal">✅ حالات حالية: ${live.cases.length}</span>
+          ${live.refs.length ? `<span class="batch-pill">🚑 إحالات: ${live.refs.length}</span>` : ''}
+          ${live.opsDays.length ? `<span class="batch-pill">🩺 فرز/GHO: ${live.opsDays.length} يوم</span>` : ''}
+          ${batch.casesSkipped ? `<span class="batch-pill">⏭️ مكرر: ${batch.casesSkipped}</span>` : ''}
+          ${multiCycleBadge}
+        </div>
+        ${batch.note ? `<div class="batch-note-line">📝 ${escapeHtmlAttr(batch.note)}</div>` : ''}
+        <div class="batch-actions">
+          <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeHtmlAttr(batch.id)}', false)">👁️ معاينة</button>
+          <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeHtmlAttr(batch.id)}', false)">✏️ تعديل</button>
+          <button type="button" class="btn-action btn-pdf" onclick="deleteMergedBatch('${escapeHtmlAttr(batch.id)}')">🗑️ حذف النسخة</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  const legacyGroups = getLegacyDeviceGroups(cycleFilter);
+  if (legacyWrap && legacyList) {
+    legacyWrap.classList.toggle('hidden', legacyGroups.length === 0);
+    if (legacyGroups.length > 0) {
+      legacyList.innerHTML = legacyGroups.map(g => {
+        const span = g.dateMin
+          ? (g.dateMin === g.dateMax ? fmtShortDate(g.dateMin) : `${fmtShortDate(g.dateMin)} → ${fmtShortDate(g.dateMax)}`)
+          : '—';
+        return `<div class="batch-card legacy-group-card">
+          <div class="batch-card-head">
+            <div class="batch-file-title"><span class="batch-type-tag">📦 سابق</span> 👤 ${escapeHtmlAttr(g.senderName)}</div>
+            <span class="device-pill" style="font-size:10px;padding:2px 7px;">${escapeHtmlAttr(g.deviceId)}</span>
+          </div>
+          <div class="batch-meta-pills">
+            <span class="batch-pill">📅 ${escapeHtmlAttr(span)}</span>
+            <span class="batch-pill batch-pill-teal">حالات: ${g.cases.length}</span>
+            ${g.refs.length ? `<span class="batch-pill">🚑 إحالات: ${g.refs.length}</span>` : ''}
+            ${g.opsDays.length ? `<span class="batch-pill">🩺 فرز/GHO: ${g.opsDays.length} يوم</span>` : ''}
+          </div>
+          <div class="batch-actions">
+            <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeHtmlAttr(g.deviceId)}', true)">👁️ معاينة</button>
+            <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeHtmlAttr(g.deviceId)}', true)">✏️ تعديل</button>
+            <button type="button" class="btn-action btn-pdf" onclick="deleteLegacyDeviceGroup('${escapeHtmlAttr(g.deviceId)}')">🗑️ حذف</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+  }
+}
+
+function getRecordsForTarget(target) {
+  if (!target) return { title: '', senderName: '', note: '', cases: [], refs: [], opsDays: [], liveDates: [] };
+  if (!target.isLegacy) {
+    const batch = mergeBatches.find(b => b.id === target.id);
+    if (!batch) return null;
+    const live = getBatchLiveData(batch);
+    return {
+      batch,
+      title: batch.fileName,
+      senderName: batch.senderName,
+      note: batch.note || '',
+      ...live
+    };
+  }
+  const cy = target.cycle || 'all';
+  const groups = getLegacyDeviceGroups(cy);
+  const g = groups.find(x => x.deviceId === target.id);
+  if (!g) return null;
+  return {
+    batch: null,
+    title: `بيانات الجهاز السابق: ${g.deviceId}`,
+    senderName: g.senderName,
+    note: '',
+    cases: g.cases,
+    refs: g.refs,
+    opsDays: g.opsDays,
+    liveDates: g.liveDates,
+    dateMin: g.dateMin,
+    dateMax: g.dateMax
+  };
+}
+
+function openBatchPreviewModal(id, isLegacy) {
+  const cy = (document.getElementById('batchCycleFilter') && document.getElementById('batchCycleFilter').value) || 'all';
+  activeBatchPreviewTarget = { id, isLegacy: Boolean(isLegacy), cycle: cy };
+  renderBatchPreviewContent();
+  openModal('batchPreviewModal');
+}
+
+function renderBatchPreviewContent() {
+  const info = getRecordsForTarget(activeBatchPreviewTarget);
+  if (!info) {
+    closeModal('batchPreviewModal');
+    return;
+  }
+  const titleEl = document.getElementById('batchPreviewTitle');
+  const sumEl = document.getElementById('batchPreviewSummary');
+  const tbody = document.getElementById('batchPreviewTbody');
+  const extrasEl = document.getElementById('batchPreviewExtras');
+
+  if (titleEl) titleEl.textContent = `👁️ معاينة: ${info.title}`;
+  const fCnt = info.cases.filter(isFemaleCase).length;
+  const mCnt = info.cases.length - fCnt;
+  const span = info.dateMin ? (info.dateMin === info.dateMax ? fmtShortDate(info.dateMin) : `${fmtShortDate(info.dateMin)} → ${fmtShortDate(info.dateMax)}`) : '—';
+  if (sumEl) {
+    sumEl.innerHTML = [
+      `👤 المُرسل: ${escapeHtmlAttr(info.senderName)}`,
+      `📅 التواريخ: ${escapeHtmlAttr(span)}`,
+      `📊 الحالات: ${info.cases.length} (إناث ${fCnt} / ذكور ${mCnt})`,
+      info.refs.length ? `🚑 الإحالات: ${info.refs.length}` : '',
+      info.opsDays.length ? `🩺 أيام الفرز/GHO: ${info.opsDays.length}` : ''
+    ].filter(Boolean).map(t => `<span class="batch-pill">${t}</span>`).join('');
+  }
+
+  if (tbody) {
+    const sorted = info.cases.slice().sort((a, b) => (a.date + ' ' + a.time).localeCompare(b.date + ' ' + b.time));
+    tbody.innerHTML = sorted.length
+      ? sorted.map((c, idx) => `<tr>
+          <td><strong>${idx + 1}</strong></td>
+          <td>${escapeHtmlAttr(c.date)}</td>
+          <td>${escapeHtmlAttr(c.time)}</td>
+          <td style="font-weight:900;color:${c.gender==='Female'?'#9d174d':'#1e40af'}">${c.gender==='Female'?'👩 F':'👨 M'}</td>
+          <td dir="ltr">${escapeHtmlAttr(c.ageGroup)}</td>
+          <td>${escapeHtmlAttr(c.caseType)}</td>
+          <td>${escapeHtmlAttr(c.specialGroup)}</td>
+          <td dir="ltr" style="text-align:left;"><strong>#${c.diagId}</strong> ${escapeHtmlAttr(c.diagName)}</td>
+          <td>
+            <button class="btn-action btn-edit" style="padding:3px 6px;" onclick="closeModal('batchPreviewModal'); closeModal('backupModal'); startEditCase('${escapeHtmlAttr(c.uid)}');">✏️</button>
+            <button class="btn-action btn-pdf" style="padding:3px 6px;" onclick="deleteCase('${escapeHtmlAttr(c.uid)}')">🗑️</button>
+          </td>
+        </tr>`).join('')
+      : `<tr><td colspan="9" style="padding:14px;color:#64748b;">لا توجد حالات متبقية في هذه النسخة.</td></tr>`;
+  }
+
+  if (extrasEl) {
+    const refRows = info.refs.map(r => `<div class="mini-item"><span>🚑 ${escapeHtmlAttr(r.date)} | ${escapeHtmlAttr(r.type)} | ${escapeHtmlAttr(r.gender)} | ${escapeHtmlAttr(r.ageGroup)} ${r.comment ? `— ${escapeHtmlAttr(r.comment)}` : ''}</span></div>`).join('');
+    const opsRows = info.opsDays.map(o => `<div class="mini-item"><span>🩺 ${escapeHtmlAttr(o.date)} | الفرز: F=${o.triageF} / M=${o.triageM} | GHO: F=${o.ghoF} / M=${o.ghoM}</span></div>`).join('');
+    extrasEl.innerHTML = refRows + opsRows;
+  }
+}
+
+function openBatchEditModal(id, isLegacy) {
+  const cy = (document.getElementById('batchCycleFilter') && document.getElementById('batchCycleFilter').value) || 'all';
+  activeBatchEditTarget = { id, isLegacy: Boolean(isLegacy), cycle: cy };
+  const info = getRecordsForTarget(activeBatchEditTarget);
+  if (!info) return showToast('تعذر العثور على بيانات النسخة');
+
+  document.getElementById('batchEditTitle').textContent = isLegacy ? '✏️ تعديل مساهمة جهاز سابق' : '✏️ تعديل النسخة المدمجة';
+  document.getElementById('batchEditInfo').textContent = `📄 ${info.title} | الحالات الحالية: ${info.cases.length} | الإحالات: ${info.refs.length} | أيام الفرز/GHO: ${info.opsDays.length}`;
+  document.getElementById('batchEditSenderInput').value = info.senderName || '';
+  document.getElementById('batchEditNoteWrap').classList.toggle('hidden', Boolean(isLegacy));
+  document.getElementById('batchEditNoteInput').value = info.note || '';
+
+  const fromSel = document.getElementById('batchEditFromDate');
+  const countByDate = {};
+  info.cases.forEach(c => { countByDate[c.date] = (countByDate[c.date] || 0) + 1; });
+  fromSel.innerHTML = `<option value="">— بدون تغيير التاريخ —</option>` +
+    (info.liveDates.length ? `<option value="__ALL__">📌 جميع تواريخ النسخة (${info.cases.length} حالة)</option>` : '') +
+    info.liveDates.map(dt => `<option value="${escapeHtmlAttr(dt)}">${escapeHtmlAttr(dt)} (${countByDate[dt] || 0} حالة)</option>`).join('');
+  document.getElementById('batchEditToDate').value = info.dateMin || (document.getElementById('workDate') && document.getElementById('workDate').value) || '';
+
+  openModal('batchEditModal');
+}
+
+function saveBatchEdit() {
+  if (!activeBatchEditTarget) return;
+  const info = getRecordsForTarget(activeBatchEditTarget);
+  if (!info) return closeModal('batchEditModal');
+
+  const newSender = document.getElementById('batchEditSenderInput').value.trim();
+  const newNote = document.getElementById('batchEditNoteInput').value.trim();
+  const fromDate = document.getElementById('batchEditFromDate').value;
+  const toDate = document.getElementById('batchEditToDate').value;
+
+  if (fromDate && !toDate) {
+    return showToast('⚠️ حدد التاريخ الجديد الصحيح لنقل الحالات إليه');
+  }
+
+  captureUndoSnapshot(`تعديل النسخة: ${info.title}`);
+
+  const shiftMatch = dt => {
+    if (!fromDate || !toDate) return false;
+    return fromDate === '__ALL__' ? true : (dt === fromDate);
+  };
+
+  let movedCases = 0;
+  const nowTs = Date.now();
+
+  const targetCaseSet = new Set(info.cases.map(c => c.uid));
+  allCases.forEach(c => {
+    if (!targetCaseSet.has(c.uid)) return;
+    if (newSender) c.enteredBy = newSender;
+    if (shiftMatch(c.date) && c.date !== toDate) {
+      c.date = toDate;
+      c.updatedAt = nowTs;
+      movedCases++;
+    }
+  });
+
+  const targetRefSet = new Set(info.refs.map(r => r.uid));
+  standaloneRefs.forEach(r => {
+    if (!targetRefSet.has(r.uid)) return;
+    if (newSender) r.enteredBy = newSender;
+    if (shiftMatch(r.date) && r.date !== toDate) {
+      r.date = toDate;
+      r.updatedAt = nowTs;
+    }
+  });
+
+  info.opsDays.forEach(o => {
+    const srcEntry = dailyOps[o.date];
+    if (!srcEntry || !srcEntry.byDevice || !srcEntry.byDevice[o.dev]) return;
+    const devObj = srcEntry.byDevice[o.dev];
+    if (newSender) devObj.name = newSender;
+
+    if (shiftMatch(o.date) && o.date !== toDate) {
+      const movedObj = JSON.parse(JSON.stringify(devObj));
+      movedObj.updatedAt = nowTs;
+      delete srcEntry.byDevice[o.dev];
+      recalcDailyOpsTotals(srcEntry);
+      if (Object.keys(srcEntry.byDevice).length === 0 && (srcEntry.triageF + srcEntry.triageM + srcEntry.ghoF + srcEntry.ghoM === 0)) {
+        delete dailyOps[o.date];
+      }
+      const dstEntry = normalizeDailyOpsEntry(dailyOps[toDate], getOrCreateDeviceId(), getCurrentMemberName());
+      if (dstEntry.byDevice[o.dev]) {
+        dstEntry.byDevice[o.dev].triageF += movedObj.triageF;
+        dstEntry.byDevice[o.dev].triageM += movedObj.triageM;
+        dstEntry.byDevice[o.dev].ghoF += movedObj.ghoF;
+        dstEntry.byDevice[o.dev].ghoM += movedObj.ghoM;
+        dstEntry.byDevice[o.dev].name = movedObj.name;
+        dstEntry.byDevice[o.dev].updatedAt = nowTs;
+        if (movedObj.batchId) dstEntry.byDevice[o.dev].batchId = movedObj.batchId;
+      } else {
+        dstEntry.byDevice[o.dev] = movedObj;
+      }
+      dailyOps[toDate] = recalcDailyOpsTotals(dstEntry);
+
+      if (info.batch && info.batch.opsContrib && info.batch.opsContrib[o.date] && info.batch.opsContrib[o.date][o.dev]) {
+        const contrib = info.batch.opsContrib[o.date][o.dev];
+        delete info.batch.opsContrib[o.date][o.dev];
+        if (Object.keys(info.batch.opsContrib[o.date]).length === 0) delete info.batch.opsContrib[o.date];
+        if (!info.batch.opsContrib[toDate]) info.batch.opsContrib[toDate] = {};
+        info.batch.opsContrib[toDate][o.dev] = contrib;
+      }
+    }
+  });
+
+  if (info.batch) {
+    if (newSender) info.batch.senderName = newSender;
+    info.batch.note = newNote;
+    const live = getBatchLiveData(info.batch);
+    info.batch.dateMin = live.dateMin;
+    info.batch.dateMax = live.dateMax;
+    info.batch.cycles = live.cycles;
+  }
+
+  allCases.sort((a, b) => (a.date + ' ' + a.time).localeCompare(b.date + ' ' + b.time));
+  recalculateDailySerials();
+  saveAllState();
+  refreshAllViews();
+  renderQuickPicks();
+  populateBatchCycleFilter(false);
+  renderMergedBatchesUI();
+  updateUndoBannersUI();
+  closeModal('batchEditModal');
+  activeBatchEditTarget = null;
+  showToast(`✅ تم حفظ التعديل بنجاح${movedCases ? ` (نُقلت ${movedCases} حالة إلى ${toDate})` : ''}`);
+}
+
+function deleteMergedBatch(batchId) {
+  const batch = mergeBatches.find(b => b.id === batchId);
+  if (!batch) return;
+  const live = getBatchLiveData(batch);
+  const confirmMsg = `🗑️ حذف النسخة المدمجة بالكامل؟\n\nالملف: ${batch.fileName}\nالمُرسل: ${batch.senderName}\n\nسيتم حذف:\n• ${live.cases.length} حالة\n• ${live.refs.length} إحالة\n• ${live.opsDays.length} يوم فرز/GHO\n\n(لن تتأثر بياناتك أو بقية الزملاء — ويتاح زر التراجع الفوري بعد الحذف)`;
+  if (!confirm(confirmMsg)) return;
+
+  captureUndoSnapshot(`حذف النسخة: ${batch.fileName} (${live.cases.length} حالة)`);
+  const rem = removeMergedBatchCore(batchId);
+  recalculateDailySerials();
+  saveAllState();
+  refreshAllViews();
+  renderQuickPicks();
+
+  document.getElementById('modalTotalCases').textContent = allCases.length;
+  updateBackupScopePreview();
+  populateBatchCycleFilter(false);
+  renderMergedBatchesUI();
+  updateUndoBannersUI();
+  showToast(`🗑️ تم حذف النسخة (-${rem.cases} حالة${rem.refs ? ` | -${rem.refs} إحالة` : ''}) — متاح تراجع فوري`);
+}
+
+function deleteLegacyDeviceGroup(devId) {
+  const cy = (document.getElementById('batchCycleFilter') && document.getElementById('batchCycleFilter').value) || 'all';
+  const g = getLegacyDeviceGroups(cy).find(x => x.deviceId === devId);
+  if (!g) return;
+  const cyLbl = cy === 'all' ? 'جميع الدورات' : `دورة ${cy}`;
+  if (!confirm(`🗑️ حذف بيانات الجهاز السابق (${g.senderName} / ${devId}) في ${cyLbl}؟\n\n• ${g.cases.length} حالة\n• ${g.refs.length} إحالة\n• ${g.opsDays.length} يوم فرز/GHO\n\n(يمكنك التراجع فوراً بعد الحذف)`)) return;
+
+  captureUndoSnapshot(`حذف مساهمة سابقة: ${g.senderName} (${g.cases.length} حالة)`);
+  const cSet = new Set(g.cases.map(c => c.uid));
+  const rSet = new Set(g.refs.map(r => r.uid));
+  allCases = allCases.filter(c => !cSet.has(c.uid));
+  standaloneRefs = standaloneRefs.filter(r => !rSet.has(r.uid));
+  g.opsDays.forEach(o => {
+    const e = dailyOps[o.date];
+    if (e && e.byDevice && e.byDevice[devId]) {
+      delete e.byDevice[devId];
+      recalcDailyOpsTotals(e);
+      if (Object.keys(e.byDevice).length === 0 && (e.triageF + e.triageM + e.ghoF + e.ghoM === 0)) delete dailyOps[o.date];
+    }
+  });
+
+  recalculateDailySerials();
+  saveAllState();
+  refreshAllViews();
+  renderQuickPicks();
+  document.getElementById('modalTotalCases').textContent = allCases.length;
+  updateBackupScopePreview();
+  populateBatchCycleFilter(false);
+  renderMergedBatchesUI();
+  updateUndoBannersUI();
+  showToast(`🗑️ تم حذف ${g.cases.length} حالة للجهاز السابق — متاح تراجع فوري`);
+}
+
+// -------------------- فحص الجودة السريع قبل تصدير Excel --------------------
+function runPreExportQualityCheck(targetMonth, cycleBounds) {
+  const startISO = cycleBounds.startISO;
+  const endISO = cycleBounds.endISO;
+  const findings = [];
+  let critCount = 0;
+  let warnCount = 0;
+  let infoCount = 0;
+
+  const monthCases = allCases.filter(c => c.date >= startISO && c.date <= endISO);
+  const monthRefs = [
+    ...monthCases.filter(c => c.referral && c.referral.type),
+    ...standaloneRefs.filter(r => r.date >= startISO && r.date <= endISO)
+  ];
+  const outsideCases = allCases.filter(c => c.date < startISO || c.date > endISO);
+
+  const casesByDate = {};
+  monthCases.forEach(c => {
+    casesByDate[c.date] = (casesByDate[c.date] || 0) + 1;
+  });
+  const activeDates = Object.keys(casesByDate).sort();
+
+  if (monthCases.length === 0) {
+    critCount++;
+    findings.push({
+      level: 'crit',
+      title: 'لا توجد أي حالات مسجلة داخل هذه الدورة!',
+      desc: `النطاق المختار (${fmtShortDate(startISO)} → ${fmtShortDate(endISO)}) فارغ تماماً، وسيتم تصدير ملف Excel بأصفار.`
+    });
+  }
+
+  const invalidEcho = monthCases.filter(c => !isDiagnosisCellAllowed(c.diagId, c.ageGroup, c.gender));
+  if (invalidEcho.length > 0) {
+    critCount++;
+    findings.push({
+      level: 'crit',
+      title: `حالات غير متوافقة مع قيود ECHO السريرية (${invalidEcho.length})`,
+      desc: 'راجع هذه الحالات للتأكد من مطابقة العمر والجنس مع التشخيص الرسمي.',
+      chips: invalidEcho.slice(0, 8).map(c => `${fmtShortDate(c.date)} #${c.diagId} (${c.gender}/${c.ageGroup})`)
+    });
+  }
+
+  const edewsCases = monthCases.filter(c => c.caseType === 'New' && EDEWS_DAILY_IDS.includes(c.diagId));
+  if (edewsCases.length > 0) {
+    critCount++;
+    const eMap = {};
+    edewsCases.forEach(c => {
+      const k = `#${c.diagId} ${c.diagName}`;
+      eMap[k] = (eMap[k] || 0) + 1;
+    });
+    findings.push({
+      level: 'crit',
+      title: `تنبيهات eDEWS يومية فورية داخل الدورة (${edewsCases.length} حالة جديدة)`,
+      desc: 'تأكد من استكمال استمارات التبليغ الفوري لهذه الأمراض قبل رفع التقرير.',
+      chips: Object.entries(eMap).map(([k, v]) => `${k}: ${v}`)
+    });
+  }
+
+  const triageLowDays = [];
+  const triageMissingDays = [];
+  let totalTriage = 0;
+  activeDates.forEach(dt => {
+    const op = dailyOps[dt];
+    const tTot = op ? ((Number(op.triageF) || 0) + (Number(op.triageM) || 0)) : 0;
+    totalTriage += tTot;
+    const cCnt = casesByDate[dt];
+    if (tTot > 0 && tTot < cCnt) {
+      triageLowDays.push(`${fmtShortDate(dt)}: الفرز ${tTot} < الاستشارات ${cCnt}`);
+    } else if (tTot === 0) {
+      triageMissingDays.push(fmtShortDate(dt));
+    }
+  });
+  if (triageLowDays.length > 0) {
+    warnCount++;
+    findings.push({
+      level: 'warn',
+      title: `أيام فيها الفرز التمريضي أقل من عدد الاستشارات (${triageLowDays.length})`,
+      desc: 'عادةً يكون عدد الفرز التمريضي عند المدخل مساوياً أو أكبر من عدد استشارات العيادة.',
+      chips: triageLowDays
+    });
+  }
+  if (triageMissingDays.length > 0 && monthCases.length > 0) {
+    infoCount++;
+    findings.push({
+      level: 'info',
+      title: `أيام نشطة بدون إدخال أرقام الفرز التمريضي (${triageMissingDays.length})`,
+      desc: 'إذا كان المرفق يوثّق أرقام ممرض الفرز، أدخلها من تبويب «الإحالات والفرز».',
+      chips: triageMissingDays.slice(0, 10).concat(triageMissingDays.length > 10 ? [`+${triageMissingDays.length - 10} أخرى`] : [])
+    });
+  }
+
+  if (outsideCases.length > 0) {
+    warnCount++;
+    const outCycles = {};
+    outsideCases.forEach(c => {
+      const cy = getAppReportingMonthForDate(c.date);
+      outCycles[cy] = (outCycles[cy] || 0) + 1;
+    });
+    findings.push({
+      level: 'warn',
+      title: `توجد حالات خارج الدورة المختارة (${outsideCases.length} حالة)`,
+      desc: 'لن تُضمّن هذه الحالات في ملف Excel الحالي. تحقق من تاريخها أو من حدود الدورة إذا كان هناك خطأ في إدخال زميل.',
+      chips: Object.entries(outCycles).sort().map(([cy, cnt]) => `دورة ${cy}: ${cnt} حالة`),
+      actionHtml: `<button type="button" class="btn-action btn-share" style="padding:4px 9px;font-size:11px;align-self:flex-start;margin-top:3px;" onclick="closeModal('qualityCheckModal'); openBackupModal();">👥 فتح سجل النسخ المدمجة</button>`
+    });
+  }
+
+  const weeksOver5 = [];
+  for (let w = 0; w < 5; w++) {
+    const ws = addAppDaysISO(startISO, w * 7);
+    if (ws > endISO) break;
+    const rawEnd = addAppDaysISO(ws, 6);
+    const we = w === 4 ? endISO : (rawEnd <= endISO ? rawEnd : endISO);
+    const wkActiveSet = new Set();
+    activeDates.forEach(dt => { if (dt >= ws && dt <= we) wkActiveSet.add(dt); });
+    Object.entries(dailyOps).forEach(([dt, v]) => {
+      if (dt >= ws && dt <= we && v && ((Number(v.triageF) || 0) + (Number(v.triageM) || 0) + (Number(v.ghoF) || 0) + (Number(v.ghoM) || 0) > 0)) {
+        wkActiveSet.add(dt);
+      }
+    });
+    if (wkActiveSet.size > 5) {
+      weeksOver5.push(`W${w + 1}: ${wkActiveSet.size} أيام نشطة`);
+    }
+  }
+  if (weeksOver5.length > 0) {
+    warnCount++;
+    findings.push({
+      level: 'warn',
+      title: 'أسابيع تحتوي على أكثر من 5 أيام مسجلة',
+      desc: 'القالب الرسمي يتسع لـ 5 جداول يومية فقط في كل أسبوع؛ لذا ستُدمج الأيام الإضافية (6 و7) في الجدول الخامس.',
+      chips: weeksOver5
+    });
+  }
+
+  const todayISO = new Date().toISOString().split('T')[0];
+  const checkEnd = endISO < todayISO ? endISO : todayISO;
+  const emptyWorkDays = [];
+  if (monthCases.length > 0 && startISO <= checkEnd) {
+    let cur = startISO;
+    let guard = 0;
+    while (cur <= checkEnd && guard < 40) {
+      const [yy, mm, dd] = cur.split('-').map(Number);
+      const dow = new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay();
+      if (dow !== 5 && dow !== 6 && !casesByDate[cur]) {
+        emptyWorkDays.push(fmtShortDate(cur));
+      }
+      cur = addAppDaysISO(cur, 1);
+      guard++;
+    }
+  }
+  if (emptyWorkDays.length > 0 && emptyWorkDays.length <= 20) {
+    infoCount++;
+    findings.push({
+      level: 'info',
+      title: `أيام عمل (الأحد–الخميس) بدون حالات مسجلة (${emptyWorkDays.length})`,
+      desc: 'ملاحظة للتأكد من عدم نسيان استيراد ملف يوم محدد من أحد أعضاء الفريق.',
+      chips: emptyWorkDays.slice(0, 12).concat(emptyWorkDays.length > 12 ? [`+${emptyWorkDays.length - 12} أخرى`] : [])
+    });
+  }
+
+  if (critCount === 0 && warnCount === 0 && infoCount === 0) {
+    findings.push({
+      level: 'ok',
+      title: 'جميع الفحوصات سليمة!',
+      desc: 'لا توجد أخطاء أو تعارضات أو تحذيرات في بيانات هذه الدورة — الملف جاهز للتصدير والرفع.'
+    });
+  }
+
+  const cycleBatchesCount = mergeBatches.filter(b => getBatchLiveData(b).cycles.includes(targetMonth)).length;
+  return {
+    targetMonth,
+    startISO,
+    endISO,
+    totalCases: monthCases.length,
+    totalRefs: monthRefs.length,
+    totalTriage,
+    activeDaysCount: activeDates.length,
+    cycleBatchesCount,
+    critCount,
+    warnCount,
+    infoCount,
+    findings,
+    shouldPromptBeforeExport: critCount > 0 || warnCount > 0 || (monthCases.length > 0 && triageMissingDays.length > 0)
+  };
+}
+
+function openQualityCheckModal(mode, targetMonthArg, cycleBoundsArg, qcArg) {
+  const targetMonth = targetMonthArg || document.getElementById('reportMonthPicker').value || getAppReportingMonthForDate(document.getElementById('workDate').value);
+  const cycleBounds = cycleBoundsArg || getAppReportingMonthBounds(targetMonth);
+  const qc = qcArg || runPreExportQualityCheck(targetMonth, cycleBounds);
+  const isManualCheck = mode === 'check';
+  pendingQualityExport = isManualCheck ? null : { mode: mode === 'share' ? 'share' : 'save' };
+
+  document.getElementById('qcModalTitle').textContent = isManualCheck
+    ? `✅ فحص جودة دورة ${targetMonth}`
+    : `✅ فحص الجودة السريع قبل ${mode === 'share' ? 'إرسال' : 'حفظ'} Excel (${targetMonth})`;
+
+  document.getElementById('qcSummaryBanner').innerHTML = [
+    `<span class="batch-pill batch-pill-teal">📅 ${fmtShortDate(qc.startISO)} → ${fmtShortDate(qc.endISO)}</span>`,
+    `<span class="batch-pill">📊 الاستشارات: ${qc.totalCases}</span>`,
+    `<span class="batch-pill">🚑 الإحالات: ${qc.totalRefs}</span>`,
+    `<span class="batch-pill">🩺 الفرز: ${qc.totalTriage}</span>`,
+    `<span class="batch-pill">📆 أيام نشطة: ${qc.activeDaysCount}</span>`,
+    qc.cycleBatchesCount ? `<span class="batch-pill">🗂️ نسخ مدمجة: ${qc.cycleBatchesCount}</span>` : ''
+  ].filter(Boolean).join('');
+
+  const iconFor = lvl => lvl === 'crit' ? '🚨' : (lvl === 'warn' ? '⚠️' : (lvl === 'info' ? 'ℹ️' : '✅'));
+  document.getElementById('qcFindingsList').innerHTML = qc.findings.map(f => `<div class="qc-item qc-${f.level}">
+    <div class="qc-item-head"><span>${iconFor(f.level)} ${escapeHtmlAttr(f.title)}</span></div>
+    <div>${escapeHtmlAttr(f.desc)}</div>
+    ${Array.isArray(f.chips) && f.chips.length ? `<div class="qc-details-chips">${f.chips.map(ch => `<span class="qc-chip">${escapeHtmlAttr(ch)}</span>`).join('')}</div>` : ''}
+    ${f.actionHtml || ''}
+  </div>`).join('');
+
+  const proceedBtn = document.getElementById('qcProceedBtn');
+  if (proceedBtn) {
+    if (isManualCheck) {
+      proceedBtn.textContent = '📥 حفظ Excel الآن';
+      pendingQualityExport = { mode: 'save' };
+    } else if (mode === 'share') {
+      proceedBtn.textContent = '📤 متابعة وإرسال نسخة Excel الآن';
+    } else {
+      proceedBtn.textContent = '📥 متابعة وحفظ Excel بالجهاز الآن';
+    }
+  }
+
+  openModal('qualityCheckModal');
+}
+
+function proceedExportFromQualityCheck() {
+  const ctx = pendingQualityExport || { mode: 'save' };
+  pendingQualityExport = null;
+  closeModal('qualityCheckModal');
+  exportOfficialExcel(ctx.mode, true);
 }
 
 
