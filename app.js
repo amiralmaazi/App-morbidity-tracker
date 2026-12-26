@@ -2773,6 +2773,56 @@ function parseOfficialEchoExcelWorkbook(wb, fname, bytes) {
   return { name: fname, parsed: payload };
 }
 
+async function readExcelWorkbookSafely(bytes) {
+  // المحاولة 1: القراءة المباشرة عبر SheetJS (الأسرع للملفات القياسية)
+  try {
+    return XLSX.read(bytes, { type: 'array' });
+  } catch (primaryErr) {
+    // المحاولة 2: إصلاح وإعادة ضغط بنية الـ ZIP عبر JSZip تلقائياً
+    // تعالج أخطاء مثل (Bad compressed size) الناتجة عن تعديل الملف ببرامج الجوال أو استخدام Data Descriptor أو STORE للصور
+    if (typeof JSZip === 'undefined') throw primaryErr;
+
+    const isZip = bytes && bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4B && bytes[2] === 0x03 && bytes[3] === 0x04;
+    if (!isZip) throw primaryErr;
+
+    const repackWithJSZip = async (stripMedia) => {
+      const srcZip = await JSZip.loadAsync(bytes);
+      const cleanZip = new JSZip();
+      const entryNames = Object.keys(srcZip.files);
+      for (let i = 0; i < entryNames.length; i++) {
+        const entryName = entryNames[i];
+        const entryObj = srcZip.files[entryName];
+        if (!entryObj || entryObj.dir) continue;
+        if (stripMedia && /^xl\/media\//i.test(entryName)) continue;
+        const data = await entryObj.async('uint8array');
+        cleanZip.file(entryName, data, {
+          binary: true,
+          compression: 'DEFLATE',
+          compressionOptions: { level: 6 }
+        });
+      }
+      const repacked = await cleanZip.generateAsync({
+        type: 'uint8array',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 }
+      });
+      return XLSX.read(repacked, { type: 'array' });
+    };
+
+    try {
+      return await repackWithJSZip(false);
+    } catch (repackErr1) {
+      // المحاولة 3: إذا استمر الخطأ بسبب صورة مضمنة غير قياسية داخل xl/media، نعيد الحزم بدون الصور (لا تؤثر على قراءة الجداول)
+      try {
+        return await repackWithJSZip(true);
+      } catch (repackErr2) {
+        const detail = (primaryErr && primaryErr.message) ? primaryErr.message : String(primaryErr);
+        throw new Error(`تعذر فك ضغط ملف الإكسل تلقائياً (${detail}). افتحه في تطبيق Excel وأعد حفظه بصيغة .xlsx ثم حاول الدمج مجدداً.`);
+      }
+    }
+  }
+}
+
 async function readSingleRestoreFile(file) {
   const fname = (file && file.name) ? file.name : 'ملف_غير_مسمى';
   try {
@@ -2792,7 +2842,7 @@ async function readSingleRestoreFile(file) {
       if (!bytes || !bytes.length) {
         return { name: fname, error: 'تعذر قراءة بيانات ملف الإكسل من الجهاز' };
       }
-      const wb = XLSX.read(bytes, { type: 'array' });
+      const wb = await readExcelWorkbookSafely(bytes);
       const sheetNames = wb.SheetNames || [];
       if (!sheetNames.length) {
         return { name: fname, error: 'ملف الإكسل لا يحتوي على أي أوراق عمل' };
