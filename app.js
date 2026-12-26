@@ -57,7 +57,7 @@ function normalizeDailyOpsEntry(entry, fallbackDevId, fallbackName) {
   if (e.byDevice && typeof e.byDevice === 'object' && Object.keys(e.byDevice).length > 0) {
     Object.entries(e.byDevice).forEach(([dev, v]) => {
       if (!v || typeof v !== 'object') return;
-      out.byDevice[dev] = {
+      const item = {
         name: String(v.name || fallbackName || dev),
         triageF: Math.max(0, Number(v.triageF) || 0),
         triageM: Math.max(0, Number(v.triageM) || 0),
@@ -65,6 +65,8 @@ function normalizeDailyOpsEntry(entry, fallbackDevId, fallbackName) {
         ghoM: Math.max(0, Number(v.ghoM) || 0),
         updatedAt: Number(v.updatedAt) || 0
       };
+      if (v.batchId) item.batchId = String(v.batchId);
+      out.byDevice[dev] = item;
     });
   } else {
     const tf = Math.max(0, Number(e.triageF) || 0);
@@ -73,11 +75,13 @@ function normalizeDailyOpsEntry(entry, fallbackDevId, fallbackName) {
     const gm = Math.max(0, Number(e.ghoM) || 0);
     if (tf + tm + gf + gm > 0) {
       const key = fallbackDevId || getOrCreateDeviceId();
-      out.byDevice[key] = {
+      const item = {
         name: String(fallbackName || getCurrentMemberName()),
         triageF: tf, triageM: tm, ghoF: gf, ghoM: gm,
         updatedAt: Number(e.updatedAt) || 0
       };
+      if (e.batchId) item.batchId = String(e.batchId);
+      out.byDevice[key] = item;
     }
   }
   recalcDailyOpsTotals(out);
@@ -304,6 +308,46 @@ function loadAllState(cb) {
   recalculateDailySerials();
   loadUndoSnapshotFromIDB();
   cb();
+
+  // استعادة تلقائية من نسخة IndexedDB الاحتياطية إذا كانت localStorage فارغة أو مسحت
+  if (allCases.length === 0 && Object.keys(dailyOps).length === 0 && standaloneRefs.length === 0) {
+    try {
+      const req = indexedDB.open('ECHO23028_DB', 1);
+      req.onupgradeneeded = e => {
+        if (!e.target.result.objectStoreNames.contains('store')) e.target.result.createObjectStore('store');
+      };
+      req.onsuccess = e => {
+        try {
+          const tx = e.target.result.transaction('store', 'readonly');
+          const g = tx.objectStore('store').get('snapshot');
+          g.onsuccess = () => {
+            if (!g.result || typeof g.result !== 'string') return;
+            try {
+              const snap = JSON.parse(g.result);
+              const snapCases = Array.isArray(snap.allCases) ? snap.allCases : [];
+              const snapRefs = Array.isArray(snap.standaloneRefs) ? snap.standaloneRefs : [];
+              const snapOps = (snap.dailyOps && typeof snap.dailyOps === 'object') ? snap.dailyOps : {};
+              if (snapCases.length > 0 || snapRefs.length > 0 || Object.keys(snapOps).length > 0) {
+                allCases = snapCases;
+                standaloneRefs = snapRefs;
+                dailyOps = snapOps;
+                if (snap.diagComments && typeof snap.diagComments === 'object') diagComments = snap.diagComments;
+                if (snap.facility && typeof snap.facility === 'object') facility = { ...facility, ...snap.facility };
+                if (snap.reportingCycles && typeof snap.reportingCycles === 'object') reportingCycles = snap.reportingCycles;
+                if (Array.isArray(snap.mergeBatches)) mergeBatches = snap.mergeBatches;
+                Object.keys(dailyOps).forEach(dt => {
+                  dailyOps[dt] = normalizeDailyOpsEntry(dailyOps[dt], myDev, myName);
+                });
+                recalculateDailySerials();
+                cb();
+                showToast('♻️ تمت استعادة بياناتك تلقائياً من الذاكرة الاحتياطية (IndexedDB)');
+              }
+            } catch (eParse) {}
+          };
+        } catch (eTx) {}
+      };
+    } catch (eIdb) {}
+  }
 }
 
 function excelValueToIsoDate(val, fallbackIso) {
@@ -317,13 +361,27 @@ function excelValueToIsoDate(val, fallbackIso) {
     if (!isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
   }
   const s = String(val).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const ymd = s.match(/^(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})/);
+  if (ymd) {
+    const yr = Number(ymd[1]);
+    const mon = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
   const dmy = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/);
   if (dmy) {
-    const day = Number(dmy[1]);
-    const mon = Number(dmy[2]);
+    const p1 = Number(dmy[1]);
+    const p2 = Number(dmy[2]);
     let yr = Number(dmy[3]);
     if (yr < 100) yr += 2000;
+    // دعم DD/MM/YYYY افتراضياً، ومعالجة الصيغة الأمريكية MM/DD/YYYY تلقائياً عندما يكون الرقم الثاني > 12
+    let day = p1, mon = p2;
+    if (p2 > 12 && p1 >= 1 && p1 <= 12 && p2 <= 31) {
+      mon = p1;
+      day = p2;
+    }
     if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
       return `${yr}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
@@ -1003,19 +1061,20 @@ function renderDailyLog() {
     if (c.elderly65) extras.push('👴>65');
     if (c.referral) extras.push('🚑Ref');
     if (c.restrictedDrugs && c.restrictedDrugs.length) extras.push(`💉(${c.restrictedDrugs.length})`);
+    const safeUid = escapeJsAttr(c.uid);
     return `<tr>
-      <td><span class="badge-serial">#${c.serial}</span>${c.enteredBy ? `<div><span class="member-tag">${c.enteredBy}</span></div>` : ''}</td>
-      <td>${c.time}</td>
-      <td>${c.date}</td>
-      <td><span onclick="quickToggleGender('${c.uid}')" style="cursor:pointer;font-weight:900;color:${c.gender==='Female'?'#9d174d':'#1e40af'}">${c.gender==='Female'?'👩 F':'👨 M'}</span></td>
-      <td dir="ltr">${c.ageGroup}</td>
-      <td>${c.caseType} <small style="color:#64748b;">(${c.benType || c.caseType})</small></td>
-      <td>${c.specialGroup}</td>
-      <td dir="ltr" style="text-align:left;"><strong>#${c.diagId}</strong> ${c.diagName}</td>
+      <td><span class="badge-serial">#${c.serial}</span>${c.enteredBy ? `<div><span class="member-tag">${escapeHtmlAttr(c.enteredBy)}</span></div>` : ''}</td>
+      <td>${escapeHtmlAttr(c.time)}</td>
+      <td>${escapeHtmlAttr(c.date)}</td>
+      <td><span onclick="quickToggleGender('${safeUid}')" style="cursor:pointer;font-weight:900;color:${c.gender==='Female'?'#9d174d':'#1e40af'}">${c.gender==='Female'?'👩 F':'👨 M'}</span></td>
+      <td dir="ltr">${escapeHtmlAttr(c.ageGroup)}</td>
+      <td>${escapeHtmlAttr(c.caseType)} <small style="color:#64748b;">(${escapeHtmlAttr(c.benType || c.caseType)})</small></td>
+      <td>${escapeHtmlAttr(c.specialGroup)}</td>
+      <td dir="ltr" style="text-align:left;"><strong>#${c.diagId}</strong> ${escapeHtmlAttr(c.diagName)}</td>
       <td>${extras.join(' ') || '—'}</td>
       <td>
-        <button class="btn-action btn-edit" style="padding:4px 7px;" onclick="startEditCase('${c.uid}')">✏️</button>
-        <button class="btn-action btn-pdf" style="padding:4px 7px;" onclick="deleteCase('${c.uid}')">🗑️</button>
+        <button class="btn-action btn-edit" style="padding:4px 7px;" onclick="startEditCase('${safeUid}')">✏️</button>
+        <button class="btn-action btn-pdf" style="padding:4px 7px;" onclick="deleteCase('${safeUid}')">🗑️</button>
       </td>
     </tr>`;
   }).join('');
@@ -1038,8 +1097,8 @@ function renderOpsUI() {
     const contributors = Object.entries(ops.byDevice || {}).filter(([, v]) => (v.triageF + v.triageM + v.ghoF + v.ghoM) > 0);
     if (contributors.length > 1) {
       bdBox.classList.remove('hidden');
-      bdBox.innerHTML = `<div class="section-title" style="margin-bottom:6px;"><span>👥 تفصيل مساهمة الفريق ليوم ${d} (مجموع تلقائي بدون تداخل)</span></div>` +
-        contributors.map(([, v]) => `<div class="mini-item"><span>👤 <strong>${v.name}</strong></span><span>الفرز: F=${v.triageF} / M=${v.triageM} | GHO: F=${v.ghoF} / M=${v.ghoM}</span></div>`).join('');
+      bdBox.innerHTML = `<div class="section-title" style="margin-bottom:6px;"><span>👥 تفصيل مساهمة الفريق ليوم ${escapeHtmlAttr(d)} (مجموع تلقائي بدون تداخل)</span></div>` +
+        contributors.map(([, v]) => `<div class="mini-item"><span>👤 <strong>${escapeHtmlAttr(v.name)}</strong></span><span>الفرز: F=${v.triageF} / M=${v.triageM} | GHO: F=${v.ghoF} / M=${v.ghoM}</span></div>`).join('');
     } else {
       bdBox.classList.add('hidden');
     }
@@ -1049,17 +1108,17 @@ function renderOpsUI() {
   document.getElementById('standaloneReferralsList').innerHTML = dayRefs.map(r => {
     const rt = REFERRAL_TYPES.find(x => x.id === r.type);
     return `<div class="mini-item">
-      <span>🚑 <strong>${rt ? rt.ar : r.type}</strong> | ${r.gender} | ${r.ageGroup} ${r.cash ? '| 💵 نقدية' : ''} — ${r.comment || 'بدون ملاحظة'}</span>
-      <button class="btn-action btn-pdf" style="padding:4px 8px;" onclick="deleteStandaloneRef('${r.uid}')">حذف</button>
+      <span>🚑 <strong>${escapeHtmlAttr(rt ? rt.ar : r.type)}</strong> | ${escapeHtmlAttr(r.gender)} | ${escapeHtmlAttr(r.ageGroup)} ${r.cash ? '| 💵 نقدية' : ''} — ${escapeHtmlAttr(r.comment || 'بدون ملاحظة')}</span>
+      <button class="btn-action btn-pdf" style="padding:4px 8px;" onclick="deleteStandaloneRef('${escapeJsAttr(r.uid)}')">حذف</button>
     </div>`;
-  }).join('') || `<div style="font-size:12px;color:#64748b;margin-top:6px;">لا توجد إحالات مستقلة ليوم ${d}</div>`;
+  }).join('') || `<div style="font-size:12px;color:#64748b;margin-top:6px;">لا توجد إحالات مستقلة ليوم ${escapeHtmlAttr(d)}</div>`;
 
   const cmts = Object.entries(diagComments).filter(([, v]) => v.hfmd || v.hfam);
   document.getElementById('savedCommentsList').innerHTML = cmts.map(([id, v]) => {
     const diag = DIAGNOSES.find(x => x.id === Number(id));
     return `<div class="mini-item">
-      <span><strong>#${id} ${diag ? diag.name : ''}</strong> — HFMD: ${v.hfmd || '-'} | HFAM: ${v.hfam || '-'}</span>
-      <button class="btn-action btn-pdf" style="padding:4px 8px;" onclick="deleteDiagComment(${id})">حذف</button>
+      <span><strong>#${Number(id)} ${escapeHtmlAttr(diag ? diag.name : '')}</strong> — HFMD: ${escapeHtmlAttr(v.hfmd || '-')} | HFAM: ${escapeHtmlAttr(v.hfam || '-')}</span>
+      <button class="btn-action btn-pdf" style="padding:4px 8px;" onclick="deleteDiagComment(${Number(id)})">حذف</button>
     </div>`;
   }).join('');
 }
@@ -1355,7 +1414,7 @@ function renderReports() {
       return `<td class="tpl-tot-all">${v}</td>`;
     }).join('');
     const cmt = diagComments[d.id] || {};
-    matBody += `<tr><td><b>${d.id}</b></td><td class="diag-name-cell">${d.name}</td>${cellsHtml}<td class="cmt-cell">${cmt.hfmd || ''}</td><td class="cmt-cell">${cmt.hfam || ''}</td></tr>`;
+    matBody += `<tr><td><b>${d.id}</b></td><td class="diag-name-cell">${escapeHtmlAttr(d.name)}</td>${cellsHtml}<td class="cmt-cell">${escapeHtmlAttr(cmt.hfmd || '')}</td><td class="cmt-cell">${escapeHtmlAttr(cmt.hfam || '')}</td></tr>`;
   });
   matBody += `<tr class="tpl-grand-row"><td colspan="2">Total</td>${grandTot.map(v => `<td>${v}</td>`).join('')}<td></td><td></td></tr>`;
 
@@ -1380,7 +1439,7 @@ function renderReports() {
     const rCashM = rList.filter(r => isMaleCase(r) && r.cash).length;
     cashSums[12] += rCashF; cashSums[13] += rCashM; cashSums[14] += (rCashF + rCashM);
     const cmts = rList.map(r => r.comment).filter(Boolean).join('; ');
-    return `<tr><td class="tpl-gray-lbl">${rt.label}</td>${cells.join('')}<td class="tpl-tot-fm">${rf}</td><td class="tpl-tot-fm">${rm}</td><td class="tpl-tot-all">${rf + rm}</td><td class="cmt-cell">${cmts}</td></tr>`;
+    return `<tr><td class="tpl-gray-lbl">${escapeHtmlAttr(rt.label)}</td>${cells.join('')}<td class="tpl-tot-fm">${rf}</td><td class="tpl-tot-fm">${rm}</td><td class="tpl-tot-all">${rf + rm}</td><td class="cmt-cell">${escapeHtmlAttr(cmts)}</td></tr>`;
   }).join('');
 
   // 4. Special Groups Table (IDPs, Migrants, Disability as in template.xlsx)
@@ -1421,7 +1480,7 @@ function renderReports() {
         <div class="echo-brand-block">
           <div>
             <div class="echo-brand-title">Morbidity-IMCI<br>Daily Form</div>
-            <div class="echo-brand-sub">${facility.project || 'ECHO 23028'}</div>
+            <div class="echo-brand-sub">${escapeHtmlAttr(facility.project || 'ECHO 23028')}</div>
           </div>
           ${logoHtml}
         </div>
@@ -1452,9 +1511,9 @@ function renderReports() {
       <div class="echo-meta-strip">
         <div class="echo-meta-left">
           <table>
-            <tr><td class="echo-meta-lbl">COLLECTION SITE:</td><td>${facility.shortName || '—'}</td></tr>
-            <tr><td class="echo-meta-lbl">DATE:</td><td>${formDateDisplay}</td></tr>
-            <tr><td class="echo-meta-lbl">COLLECTED BY:</td><td>${facility.doctor || '—'}</td></tr>
+            <tr><td class="echo-meta-lbl">COLLECTION SITE:</td><td>${escapeHtmlAttr(facility.shortName || '—')}</td></tr>
+            <tr><td class="echo-meta-lbl">DATE:</td><td>${escapeHtmlAttr(formDateDisplay)}</td></tr>
+            <tr><td class="echo-meta-lbl">COLLECTED BY:</td><td>${escapeHtmlAttr(facility.doctor || '—')}</td></tr>
           </table>
         </div>
         <div class="echo-meta-center">
@@ -1681,7 +1740,7 @@ function renderAnalytics() {
       const mMax = mList[0][1] || 1;
       return `<div class="card">
         <div class="section-title"><span>👥 توزيع الحالات المسجلة حسب أعضاء الفريق (${mList.length})</span></div>
-        ${mList.map(([name, cnt]) => `<div class="bar-row"><span style="width:160px;">👤 ${name}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((cnt/mMax)*100)}%"></div></div><strong>${cnt} حالة</strong></div>`).join('')}
+        ${mList.map(([name, cnt]) => `<div class="bar-row"><span style="width:160px;">👤 ${escapeHtmlAttr(name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((cnt/mMax)*100)}%"></div></div><strong>${cnt} حالة</strong></div>`).join('')}
       </div>`;
     })()}
   `;
@@ -2477,10 +2536,16 @@ function readSheetStr(ws, colNum1, rowNum1) {
   return '';
 }
 
+function findWorkbookSheetByKey(wb, targetKey) {
+  if (!wb || !Array.isArray(wb.SheetNames)) return '';
+  const want = String(targetKey || '').trim().toLowerCase();
+  return wb.SheetNames.find(n => String(n || '').trim().toLowerCase() === want) || '';
+}
+
 function isOfficialEchoWorkbook(wb) {
   if (!wb || !Array.isArray(wb.SheetNames)) return false;
-  const names = wb.SheetNames;
-  const checkSheet = names.find(n => ['W1', 'W2', 'W3', 'W4', 'W5', 'Monthly'].includes(n));
+  const targets = ['w1', 'w2', 'w3', 'w4', 'w5', 'monthly'];
+  const checkSheet = wb.SheetNames.find(n => targets.includes(String(n || '').trim().toLowerCase()));
   if (!checkSheet) return false;
   const ws = wb.Sheets[checkSheet];
   if (!ws) return false;
@@ -2505,7 +2570,7 @@ function parseOfficialEchoExcelWorkbook(wb, fname, bytes) {
 
   const fileHash = computeBytesHash32(bytes, fname);
   const srcDevId = `XLS_${fileHash}`;
-  const weekNames = ['W1', 'W2', 'W3', 'W4', 'W5'].filter(w => wb.Sheets[w]);
+  const weekNames = ['W1', 'W2', 'W3', 'W4', 'W5'].map(w => findWorkbookSheetByKey(wb, w)).filter(Boolean);
 
   let detectedSite = '';
   let detectedDoctor = '';
@@ -2559,20 +2624,28 @@ function parseOfficialEchoExcelWorkbook(wb, fname, bytes) {
     }
 
     // 2. Reconstruct New Beneficiaries vs Follow-up Beneficiaries (Row 4/5 or 107/108)
+    // لا نُعيد توزيع المستفيدين إلا إذا كان جدول NEW BENEFICIARIES مُعبّأً فعلاً (> 0)؛ وإلا يبقى benType = caseType
     const benRowF = isSummaryBlock ? 107 : 4;
     const benRowM = isSummaryBlock ? 108 : 5;
     const newBenCols = [5, 7, 9, 11, 13, 15];
-    [['Female', benRowF], ['Male', benRowM]].forEach(([gen, rBen]) => {
-      for (let agIdx = 0; agIdx < 6; agIdx++) {
-        const nbTarget = readSheetNum(ws, newBenCols[agIdx] + colOff, rBen);
-        const matches = dayCases.filter(c => c.gender === gen && c.ageGroup === AGE_GROUPS[agIdx]);
-        if (!matches.length) continue;
-        matches.sort((a, b) => (a.caseType === 'New' ? 0 : 1) - (b.caseType === 'New' ? 0 : 1));
-        for (let mIdx = 0; mIdx < matches.length; mIdx++) {
-          matches[mIdx].benType = (mIdx < nbTarget) ? 'New' : 'Follow up';
+    let totalNewBenCells = 0;
+    for (let agIdx = 0; agIdx < 6; agIdx++) {
+      totalNewBenCells += readSheetNum(ws, newBenCols[agIdx] + colOff, benRowF);
+      totalNewBenCells += readSheetNum(ws, newBenCols[agIdx] + colOff, benRowM);
+    }
+    if (totalNewBenCells > 0) {
+      [['Female', benRowF], ['Male', benRowM]].forEach(([gen, rBen]) => {
+        for (let agIdx = 0; agIdx < 6; agIdx++) {
+          const nbTarget = readSheetNum(ws, newBenCols[agIdx] + colOff, rBen);
+          const matches = dayCases.filter(c => c.gender === gen && c.ageGroup === AGE_GROUPS[agIdx]);
+          if (!matches.length) continue;
+          matches.sort((a, b) => (a.caseType === 'New' ? 0 : 1) - (b.caseType === 'New' ? 0 : 1));
+          for (let mIdx = 0; mIdx < matches.length; mIdx++) {
+            matches[mIdx].benType = (mIdx < nbTarget) ? 'New' : 'Follow up';
+          }
         }
-      }
-    });
+      });
+    }
 
     // 3. Reconstruct Special Groups (IDPs, Migrants, Disability)
     const specShift = isSummaryBlock ? 102 : 0;
@@ -2728,8 +2801,9 @@ function parseOfficialEchoExcelWorkbook(wb, fname, bytes) {
   }
 
   // Read Monthly comments (HFMD col 31 / HFAM col 33) + fallback if all W1..W5 sheets were empty
-  if (wb.Sheets['Monthly']) {
-    const mWs = wb.Sheets['Monthly'];
+  const monthlySheetKey = findWorkbookSheetByKey(wb, 'Monthly');
+  if (monthlySheetKey && wb.Sheets[monthlySheetKey]) {
+    const mWs = wb.Sheets[monthlySheetKey];
     const mSite = readSheetStr(mWs, 3, 8);
     const mDoc = readSheetStr(mWs, 3, 10);
     if (mSite && !detectedSite) detectedSite = mSite;
@@ -2917,12 +2991,12 @@ function renderMergeReportUI(resultsList, errorList, mode) {
     </div>` : '';
 
   const okRows = resultsList.map(r => `<div class="merge-file-row">
-    <strong>📄 ${r.file}</strong> <span class="member-tag">👤 ${r.sender}</span><br>
+    <strong>📄 ${escapeHtmlAttr(r.file)}</strong> <span class="member-tag">👤 ${escapeHtmlAttr(r.sender)}</span><br>
     ✅ جديد: <b>${r.casesAdded}</b> | ✏️ محدّث: <b>${r.casesUpdated}</b> | ⏭️ مكرر: <b>${r.casesSkipped}</b> | 🚑 إحالات: <b>${r.refsAdded}</b> | 🩺 أيام فرز/GHO: <b>${r.opsDaysMerged}</b>
   </div>`).join('');
 
   const errRows = (errorList || []).map(e => `<div class="merge-file-err">
-    <strong>⚠️ ${e.name}</strong><br>${e.error}
+    <strong>⚠️ ${escapeHtmlAttr(e.name)}</strong><br>${escapeHtmlAttr(e.error)}
   </div>`).join('');
 
   content.innerHTML = summaryHtml + okRows + errRows;
@@ -3607,9 +3681,9 @@ function renderMergedBatchesUI() {
         </div>
         ${batch.note ? `<div class="batch-note-line">📝 ${escapeHtmlAttr(batch.note)}</div>` : ''}
         <div class="batch-actions">
-          <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeHtmlAttr(batch.id)}', false)">👁️ معاينة</button>
-          <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeHtmlAttr(batch.id)}', false)">✏️ تعديل</button>
-          <button type="button" class="btn-action btn-pdf" onclick="deleteMergedBatch('${escapeHtmlAttr(batch.id)}')">🗑️ حذف النسخة</button>
+          <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeJsAttr(batch.id)}', false)">👁️ معاينة</button>
+          <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeJsAttr(batch.id)}', false)">✏️ تعديل</button>
+          <button type="button" class="btn-action btn-pdf" onclick="deleteMergedBatch('${escapeJsAttr(batch.id)}')">🗑️ حذف النسخة</button>
         </div>
       </div>`;
     }).join('');
@@ -3635,9 +3709,9 @@ function renderMergedBatchesUI() {
             ${g.opsDays.length ? `<span class="batch-pill">🩺 فرز/GHO: ${g.opsDays.length} يوم</span>` : ''}
           </div>
           <div class="batch-actions">
-            <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeHtmlAttr(g.deviceId)}', true)">👁️ معاينة</button>
-            <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeHtmlAttr(g.deviceId)}', true)">✏️ تعديل</button>
-            <button type="button" class="btn-action btn-pdf" onclick="deleteLegacyDeviceGroup('${escapeHtmlAttr(g.deviceId)}')">🗑️ حذف</button>
+            <button type="button" class="btn-action btn-facility" onclick="openBatchPreviewModal('${escapeJsAttr(g.deviceId)}', true)">👁️ معاينة</button>
+            <button type="button" class="btn-action btn-edit" onclick="openBatchEditModal('${escapeJsAttr(g.deviceId)}', true)">✏️ تعديل</button>
+            <button type="button" class="btn-action btn-pdf" onclick="deleteLegacyDeviceGroup('${escapeJsAttr(g.deviceId)}')">🗑️ حذف</button>
           </div>
         </div>`;
       }).join('');
@@ -3722,8 +3796,8 @@ function renderBatchPreviewContent() {
           <td>${escapeHtmlAttr(c.specialGroup)}</td>
           <td dir="ltr" style="text-align:left;"><strong>#${c.diagId}</strong> ${escapeHtmlAttr(c.diagName)}</td>
           <td>
-            <button class="btn-action btn-edit" style="padding:3px 6px;" onclick="closeModal('batchPreviewModal'); closeModal('backupModal'); startEditCase('${escapeHtmlAttr(c.uid)}');">✏️</button>
-            <button class="btn-action btn-pdf" style="padding:3px 6px;" onclick="deleteCase('${escapeHtmlAttr(c.uid)}')">🗑️</button>
+            <button class="btn-action btn-edit" style="padding:3px 6px;" onclick="closeModal('batchPreviewModal'); closeModal('backupModal'); startEditCase('${escapeJsAttr(c.uid)}');">✏️</button>
+            <button class="btn-action btn-pdf" style="padding:3px 6px;" onclick="deleteCase('${escapeJsAttr(c.uid)}')">🗑️</button>
           </td>
         </tr>`).join('')
       : `<tr><td colspan="9" style="padding:14px;color:#64748b;">لا توجد حالات متبقية في هذه النسخة.</td></tr>`;
@@ -3804,6 +3878,7 @@ function saveBatchEdit() {
     }
   });
 
+  const destPrevRecorded = {};
   info.opsDays.forEach(o => {
     const srcEntry = dailyOps[o.date];
     if (!srcEntry || !srcEntry.byDevice || !srcEntry.byDevice[o.dev]) return;
@@ -3813,12 +3888,31 @@ function saveBatchEdit() {
     if (shiftMatch(o.date) && o.date !== toDate) {
       const movedObj = JSON.parse(JSON.stringify(devObj));
       movedObj.updatedAt = nowTs;
-      delete srcEntry.byDevice[o.dev];
+
+      // استعادة القيمة السابقة في اليوم المصدر (إن وجدت في opsContrib) بدلاً من مسحها بالكامل
+      const srcContrib = (info.batch && info.batch.opsContrib && info.batch.opsContrib[o.date])
+        ? info.batch.opsContrib[o.date][o.dev]
+        : null;
+      if (srcContrib && srcContrib.prev) {
+        srcEntry.byDevice[o.dev] = JSON.parse(JSON.stringify(srcContrib.prev));
+      } else {
+        delete srcEntry.byDevice[o.dev];
+      }
       recalcDailyOpsTotals(srcEntry);
       if (Object.keys(srcEntry.byDevice).length === 0 && (srcEntry.triageF + srcEntry.triageM + srcEntry.ghoF + srcEntry.ghoM === 0)) {
         delete dailyOps[o.date];
       }
+
       const dstEntry = normalizeDailyOpsEntry(dailyOps[toDate], getOrCreateDeviceId(), getCurrentMemberName());
+      const destKey = `${toDate}__${o.dev}`;
+      if (!Object.prototype.hasOwnProperty.call(destPrevRecorded, destKey)) {
+        // التقاط الحالة الأصلية لليوم الهدف قبل أي نقل (تُحفظ كـ prev في opsContrib لسلامة الحذف لاحقاً)
+        const existingAtDest = dstEntry.byDevice[o.dev] ? JSON.parse(JSON.stringify(dstEntry.byDevice[o.dev])) : null;
+        destPrevRecorded[destKey] = (existingAtDest && info.batch && existingAtDest.batchId === info.batch.id)
+          ? ((info.batch.opsContrib && info.batch.opsContrib[toDate] && info.batch.opsContrib[toDate][o.dev]) ? info.batch.opsContrib[toDate][o.dev].prev : null)
+          : existingAtDest;
+      }
+
       if (dstEntry.byDevice[o.dev]) {
         dstEntry.byDevice[o.dev].triageF += movedObj.triageF;
         dstEntry.byDevice[o.dev].triageM += movedObj.triageM;
@@ -3832,12 +3926,13 @@ function saveBatchEdit() {
       }
       dailyOps[toDate] = recalcDailyOpsTotals(dstEntry);
 
-      if (info.batch && info.batch.opsContrib && info.batch.opsContrib[o.date] && info.batch.opsContrib[o.date][o.dev]) {
-        const contrib = info.batch.opsContrib[o.date][o.dev];
-        delete info.batch.opsContrib[o.date][o.dev];
-        if (Object.keys(info.batch.opsContrib[o.date]).length === 0) delete info.batch.opsContrib[o.date];
+      if (info.batch && info.batch.opsContrib) {
+        if (info.batch.opsContrib[o.date]) {
+          delete info.batch.opsContrib[o.date][o.dev];
+          if (Object.keys(info.batch.opsContrib[o.date]).length === 0) delete info.batch.opsContrib[o.date];
+        }
         if (!info.batch.opsContrib[toDate]) info.batch.opsContrib[toDate] = {};
-        info.batch.opsContrib[toDate][o.dev] = contrib;
+        info.batch.opsContrib[toDate][o.dev] = { prev: destPrevRecorded[destKey] };
       }
     }
   });
@@ -4101,7 +4196,7 @@ function runPreExportQualityCheck(targetMonth, cycleBounds) {
     warnCount,
     infoCount,
     findings,
-    shouldPromptBeforeExport: critCount > 0 || warnCount > 0 || (monthCases.length > 0 && triageMissingDays.length > 0)
+    shouldPromptBeforeExport: critCount > 0 || warnCount > 0
   };
 }
 
@@ -4172,6 +4267,17 @@ function escapeHtmlAttr(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function escapeJsAttr(str) {
+  return escapeHtmlAttr(
+    String(str ?? '')
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+  );
 }
 
 function getSavedGeminiApiKey() {
@@ -5400,6 +5506,8 @@ function commitScannedCasesToLog() {
   const targetDate = (document.getElementById('scanTargetDate') && document.getElementById('scanTargetDate').value)
     || document.getElementById('workDate').value
     || new Date().toISOString().split('T')[0];
+
+  captureUndoSnapshot(`اعتماد ${selected.length} حالة من صورة السجل (${targetDate})`);
 
   const nowTime = new Date().toTimeString().slice(0, 5);
   const myDev = getOrCreateDeviceId();
